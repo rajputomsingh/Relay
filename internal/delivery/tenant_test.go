@@ -53,3 +53,25 @@ func TestDeliveryTenantIDExcludedFromJSON(t *testing.T) {
 		t.Fatal("tenant_id must not be exposed in JSON")
 	}
 }
+
+func TestDeliveryValidateTenant(t *testing.T) {
+	tests := []struct {
+		name     string
+		tenantID string
+		wantErr  bool
+	}{
+		{name: "valid tenant", tenantID: "tenant_123"},
+		{name: "empty tenant", tenantID: "", wantErr: true},
+		{name: "whitespace tenant", tenantID: "   ", wantErr: true},
+		{name: "tab tenant", tenantID: "\t", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := Delivery{TenantID: tt.tenantID}
+			if err := d.ValidateTenant(); (err != nil) != tt.wantErr {
+				t.Fatalf("ValidateTenant() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}

@@ -26,15 +26,22 @@ func TestEndpointRequestJSON(t *testing.T) {
 		{
 			name:   "create includes zero values and omits empty secret",
 			create: &CreateEndpointParams{},
-			want:   `{"name":"","url":"","event_filter":{},"max_attempts":0,"rate_limit_rps":0,"enabled":false}`,
+			want:   `{"name":"","url":"","event_filter":{},"max_attempts":0,"rate_limit_rps":0}`,
 		},
 		{
 			name: "create includes all fields",
 			create: &CreateEndpointParams{
 				Name: name, URL: endpointURL, SigningSecret: secret, EventFilter: filter,
-				MaxAttempts: maxAttempts, RateLimitRPS: rateLimit, Enabled: enabled,
+				MaxAttempts: maxAttempts, RateLimitRPS: rateLimit, Enabled: &enabled,
 			},
 			want: `{"name":"endpoint","url":"https://example.com/hook","signing_secret":"test-signing-secret","event_filter":{"sources":["test"],"event_types":["created"]},"max_attempts":3,"rate_limit_rps":10,"enabled":true}`,
+		},
+		{
+			name: "create with explicit false disables",
+			create: &CreateEndpointParams{
+				Name: name, URL: endpointURL, MaxAttempts: maxAttempts, Enabled: &disabled,
+			},
+			want: `{"name":"endpoint","url":"https://example.com/hook","event_filter":{},"max_attempts":3,"rate_limit_rps":0,"enabled":false}`,
 		},
 		{
 			name:   "update omits nil fields",

@@ -1,16 +1,19 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/endpoints"
+	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -18,17 +21,18 @@ const endpointsTimeout = 5 * time.Second
 
 type endpointsStore interface {
 	Create(context.Context, endpoints.Endpoint) (endpoints.Endpoint, error)
-	List(context.Context) ([]endpoints.Endpoint, error)
-	Get(context.Context, bson.ObjectID) (endpoints.Endpoint, error)
-	Update(context.Context, bson.ObjectID, endpoints.Update) (endpoints.Endpoint, error)
-	Disable(context.Context, bson.ObjectID) (endpoints.Endpoint, error)
+	List(context.Context, string) ([]endpoints.Endpoint, error)
+	Get(context.Context, string, bson.ObjectID) (endpoints.Endpoint, error)
+	Update(context.Context, string, bson.ObjectID, endpoints.Update) (endpoints.Endpoint, error)
+	Disable(context.Context, string, bson.ObjectID) (endpoints.Endpoint, error)
 }
 
 // EndpointsHandler exposes endpoint CRUD over HTTP.
-// TODO(#173): remove the apiKey field once ChainResolver is wired.
-// Keeps legacy RELAY_API_KEY as the single source of truth until
-// Mongo auth lands. Removing this before #173 wires ChainResolver
-// would break dual-auth consistency.
+//
+// TODO(#173): remove the apiKey field and the authorized helper once
+// ChainResolver is wired. Handler-level auth is retained per the #176
+// ordering constraint: middleware and handler checks must not diverge
+// until Mongo-backed API keys are live.
 type EndpointsHandler struct {
 	store  endpointsStore
 	apiKey string
@@ -51,32 +55,34 @@ func (h *EndpointsHandler) Register(mux *http.ServeMux) {
 // endpointResponse is the safe projection returned to clients.
 // It never contains the signing secret.
 type endpointResponse struct {
-	ID               string                `json:"id"`
-	Name             string                `json:"name"`
-	URL              string                `json:"url"`
-	HasSigningSecret bool                  `json:"has_signing_secret"`
-	Enabled          bool                  `json:"enabled"`
-	EventFilter      endpoints.EventFilter `json:"event_filter,omitempty"`
-	MaxAttempts      int                   `json:"max_attempts"`
-	RateLimitRPS     int                   `json:"rate_limit_rps,omitempty"`
-	CreatedAt        time.Time             `json:"created_at"`
-	UpdatedAt        time.Time             `json:"updated_at"`
-	DisabledAt       *time.Time            `json:"disabled_at,omitempty"`
+	ID               string                 `json:"id"`
+	Name             string                 `json:"name"`
+	URL              string                 `json:"url"`
+	Enabled          bool                   `json:"enabled"`
+	MaxAttempts      int                    `json:"max_attempts"`
+	RateLimitRPS     int                    `json:"rate_limit_rps,omitempty"`
+	HasSigningSecret bool                   `json:"has_signing_secret"`
+	EventFilter      *endpoints.EventFilter `json:"event_filter,omitempty"`
+	CreatedAt        time.Time              `json:"created_at"`
+	UpdatedAt        time.Time              `json:"updated_at"`
+	DisabledAt       *time.Time             `json:"disabled_at,omitempty"`
 }
 
 type endpointListResponse struct {
-	Endpoints []endpointResponse `json:"endpoints"`
 	Count     int                `json:"count"`
+	Endpoints []endpointResponse `json:"endpoints"`
 }
 
 type createEndpointRequest struct {
-	Name          string                `json:"name"`
-	URL           string                `json:"url"`
-	SigningSecret string                `json:"signing_secret"`
-	Enabled       *bool                 `json:"enabled"`
-	EventFilter   endpoints.EventFilter `json:"event_filter"`
-	MaxAttempts   int                   `json:"max_attempts"`
-	RateLimitRPS  int                   `json:"rate_limit_rps"`
+	Name          string                 `json:"name"`
+	URL           string                 `json:"url"`
+	SigningSecret string                 `json:"signing_secret"`
+	MaxAttempts   int                    `json:"max_attempts"`
+	RateLimitRPS  int                    `json:"rate_limit_rps"`
+	EventFilter   *endpoints.EventFilter `json:"event_filter"`
+	// Enabled is optional. When omitted, the endpoint is created enabled.
+	// When explicitly false, it is created disabled.
+	Enabled *bool `json:"enabled"`
 }
 
 type updateEndpointRequest struct {
@@ -84,57 +90,47 @@ type updateEndpointRequest struct {
 	URL           *string                `json:"url"`
 	SigningSecret *string                `json:"signing_secret"`
 	Enabled       *bool                  `json:"enabled"`
-	EventFilter   *endpoints.EventFilter `json:"event_filter"`
 	MaxAttempts   *int                   `json:"max_attempts"`
 	RateLimitRPS  *int                   `json:"rate_limit_rps"`
+	EventFilter   *endpoints.EventFilter `json:"event_filter"`
 }
 
-// ---------------------------------------------
-// HTTP methods
-// ---------------------------------------------
-
-// create godoc
-// @Summary      Create an endpoint
-// @Description  Registers a new webhook destination. The signing secret cannot be read back after creation.
-// @Tags         endpoints
-// @Accept       json
-// @Produce      json
-// @Security     ApiKeyAuth
-// @Param        endpoint  body  createEndpointRequest  true  "Endpoint configuration"
-// @Success      201  {object}  endpointResponse
-// @Failure      400  {object}  map[string]string
-// @Failure      401  {object}  map[string]string
-// @Failure      409  {object}  map[string]string
-// @Failure      503  {object}  map[string]string
-// @Router       /v1/endpoints [post]
 func (h *EndpointsHandler) create(w http.ResponseWriter, r *http.Request) {
 	if !h.authorized(w, r) {
 		return
 	}
+	tid := tenant.MustFromContext(r.Context())
 
 	var req createEndpointRequest
 	if !decodeBody(w, r, &req) {
 		return
 	}
 
-	enabled := true
-	if req.Enabled != nil {
-		enabled = *req.Enabled
+	var filter endpoints.EventFilter
+	if req.EventFilter != nil {
+		filter = *req.EventFilter
 	}
-
 	ep := endpoints.Endpoint{
+		TenantID:      string(tid),
 		Name:          req.Name,
 		URL:           req.URL,
 		SigningSecret: req.SigningSecret,
-		Enabled:       enabled,
-		EventFilter:   req.EventFilter,
 		MaxAttempts:   req.MaxAttempts,
 		RateLimitRPS:  req.RateLimitRPS,
+		EventFilter:   filter,
 	}
+	// Resolve the optional *bool into a concrete enabled state, stamping
+	// DisabledAt on an explicit disable for auditing. The store also
+	// applies the enabled-by-default invariant for literal-constructed
+	// endpoints; see Store.Create.
+	ep.ApplyEnabledState(req.Enabled)
 
+	// Validate at the handler so client errors are rejected before any
+	// store round-trip and so the HTTP status does not depend on which
+	// store implementation is wired in.
 	if err := ep.Validate(); err != nil {
 		writeEventJSON(w, http.StatusBadRequest, map[string]any{
-			"error": err.Error(),
+			"error": "invalid endpoint: " + err.Error(),
 		})
 		return
 	}
@@ -151,33 +147,24 @@ func (h *EndpointsHandler) create(w http.ResponseWriter, r *http.Request) {
 	writeEventJSON(w, http.StatusCreated, toEndpointResponse(created))
 }
 
-// list godoc
-// @Summary      List endpoints
-// @Description  Returns all registered endpoints, enabled and disabled.
-// @Tags         endpoints
-// @Produce      json
-// @Security     ApiKeyAuth
-// @Success      200  {object}  endpointListResponse
-// @Failure      401  {object}  map[string]string
-// @Failure      503  {object}  map[string]string
-// @Router       /v1/endpoints [get]
 func (h *EndpointsHandler) list(w http.ResponseWriter, r *http.Request) {
 	if !h.authorized(w, r) {
 		return
 	}
+	tid := tenant.MustFromContext(r.Context())
 
 	ctx, cancel := context.WithTimeout(r.Context(), endpointsTimeout)
 	defer cancel()
 
-	eps, err := h.store.List(ctx)
+	eps, err := h.store.List(ctx, string(tid))
 	if err != nil {
 		writeEndpointStoreError(w, err, "list")
 		return
 	}
 
 	resp := endpointListResponse{
-		Endpoints: make([]endpointResponse, 0, len(eps)),
 		Count:     len(eps),
+		Endpoints: make([]endpointResponse, 0, len(eps)),
 	}
 	for _, ep := range eps {
 		resp.Endpoints = append(resp.Endpoints, toEndpointResponse(ep))
@@ -186,23 +173,11 @@ func (h *EndpointsHandler) list(w http.ResponseWriter, r *http.Request) {
 	writeEventJSON(w, http.StatusOK, resp)
 }
 
-// get godoc
-// @Summary      Get an endpoint
-// @Description  Returns a single endpoint by ID.
-// @Tags         endpoints
-// @Produce      json
-// @Security     ApiKeyAuth
-// @Param        id  path  string  true  "Endpoint ID (MongoDB ObjectID hex)"
-// @Success      200  {object}  endpointResponse
-// @Failure      400  {object}  map[string]string
-// @Failure      401  {object}  map[string]string
-// @Failure      404  {object}  map[string]string
-// @Failure      503  {object}  map[string]string
-// @Router       /v1/endpoints/{id} [get]
 func (h *EndpointsHandler) get(w http.ResponseWriter, r *http.Request) {
 	if !h.authorized(w, r) {
 		return
 	}
+	tid := tenant.MustFromContext(r.Context())
 
 	id, ok := parseEndpointID(w, r)
 	if !ok {
@@ -212,7 +187,7 @@ func (h *EndpointsHandler) get(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), endpointsTimeout)
 	defer cancel()
 
-	ep, err := h.store.Get(ctx, id)
+	ep, err := h.store.Get(ctx, string(tid), id)
 	if err != nil {
 		writeEndpointStoreError(w, err, "get")
 		return
@@ -221,26 +196,11 @@ func (h *EndpointsHandler) get(w http.ResponseWriter, r *http.Request) {
 	writeEventJSON(w, http.StatusOK, toEndpointResponse(ep))
 }
 
-// update godoc
-// @Summary      Update an endpoint
-// @Description  Applies a partial update to an endpoint.
-// @Tags         endpoints
-// @Accept       json
-// @Produce      json
-// @Security     ApiKeyAuth
-// @Param        id        path  string                 true  "Endpoint ID (MongoDB ObjectID hex)"
-// @Param        endpoint  body  updateEndpointRequest  true  "Fields to update"
-// @Success      200  {object}  endpointResponse
-// @Failure      400  {object}  map[string]string
-// @Failure      401  {object}  map[string]string
-// @Failure      404  {object}  map[string]string
-// @Failure      409  {object}  map[string]string
-// @Failure      503  {object}  map[string]string
-// @Router       /v1/endpoints/{id} [patch]
 func (h *EndpointsHandler) update(w http.ResponseWriter, r *http.Request) {
 	if !h.authorized(w, r) {
 		return
 	}
+	tid := tenant.MustFromContext(r.Context())
 
 	id, ok := parseEndpointID(w, r)
 	if !ok {
@@ -254,15 +214,14 @@ func (h *EndpointsHandler) update(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), endpointsTimeout)
 	defer cancel()
-
-	updated, err := h.store.Update(ctx, id, endpoints.Update{
+	updated, err := h.store.Update(ctx, string(tid), id, endpoints.Update{
 		Name:          req.Name,
 		URL:           req.URL,
 		SigningSecret: req.SigningSecret,
-		EventFilter:   req.EventFilter,
+		Enabled:       req.Enabled,
 		MaxAttempts:   req.MaxAttempts,
 		RateLimitRPS:  req.RateLimitRPS,
-		Enabled:       req.Enabled,
+		EventFilter:   req.EventFilter,
 	})
 	if err != nil {
 		writeEndpointStoreError(w, err, "update")
@@ -272,23 +231,11 @@ func (h *EndpointsHandler) update(w http.ResponseWriter, r *http.Request) {
 	writeEventJSON(w, http.StatusOK, toEndpointResponse(updated))
 }
 
-// delete godoc
-// @Summary      Disable an endpoint
-// @Description  Soft-deletes an endpoint by setting enabled=false. The endpoint is not removed from the database.
-// @Tags         endpoints
-// @Produce      json
-// @Security     ApiKeyAuth
-// @Param        id  path  string  true  "Endpoint ID (MongoDB ObjectID hex)"
-// @Success      200  {object}  map[string]string
-// @Failure      400  {object}  map[string]string
-// @Failure      401  {object}  map[string]string
-// @Failure      404  {object}  map[string]string
-// @Failure      503  {object}  map[string]string
-// @Router       /v1/endpoints/{id} [delete]
 func (h *EndpointsHandler) delete(w http.ResponseWriter, r *http.Request) {
 	if !h.authorized(w, r) {
 		return
 	}
+	tid := tenant.MustFromContext(r.Context())
 
 	id, ok := parseEndpointID(w, r)
 	if !ok {
@@ -298,21 +245,18 @@ func (h *EndpointsHandler) delete(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), endpointsTimeout)
 	defer cancel()
 
-	if _, err := h.store.Disable(ctx, id); err != nil {
+	if _, err := h.store.Disable(ctx, string(tid), id); err != nil {
 		writeEndpointStoreError(w, err, "disable")
 		return
 	}
 
 	writeEventJSON(w, http.StatusOK, map[string]any{
 		"status": "disabled",
-		"id":     id.Hex(),
 	})
 }
 
-// ---------------------------------------------
-// Helpers
-// ---------------------------------------------
-
+// authorized enforces the legacy API key at the handler boundary.
+// Retained until #173 wires ChainResolver per the #176 ordering constraint.
 func (h *EndpointsHandler) authorized(w http.ResponseWriter, r *http.Request) bool {
 	return authorizeRequest(w, r, h.apiKey)
 }
@@ -340,29 +284,40 @@ func parseEndpointID(w http.ResponseWriter, r *http.Request) (bson.ObjectID, boo
 	id, err := bson.ObjectIDFromHex(r.PathValue("id"))
 	if err != nil {
 		writeEventJSON(w, http.StatusBadRequest, map[string]any{
-			"error": "invalid endpoint ID",
+			"error": "invalid endpoint id",
 		})
-		return bson.ObjectID{}, false
+		return bson.NilObjectID, false
 	}
 	return id, true
 }
 
-func decodeBody(w http.ResponseWriter, r *http.Request, target any) bool {
-	defer func() {
-		// Closing the request body is best-effort; it must not replace the handler's result.
-		_ = r.Body.Close()
-	}()
+func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeEventJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "failed to read request body",
+		})
+		return false
+	}
 
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
-	decoder.DisallowUnknownFields()
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
 
-	if err := decoder.Decode(target); err != nil {
+	if err := dec.Decode(dst); err != nil {
+		// Log safe request metadata only. Never log the request body:
+		// create requests can contain signing_secret.
+		slog.Warn("rejected request body",
+			"error", err,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"content_type", r.Header.Get("Content-Type"),
+			"body_bytes", len(body),
+		)
 		writeEventJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "invalid request body",
 		})
 		return false
 	}
-
 	return true
 }
 
@@ -371,15 +326,25 @@ func toEndpointResponse(ep endpoints.Endpoint) endpointResponse {
 		ID:               ep.ID.Hex(),
 		Name:             ep.Name,
 		URL:              ep.URL,
-		HasSigningSecret: ep.SigningSecret != "",
 		Enabled:          ep.Enabled,
-		EventFilter:      ep.EventFilter,
 		MaxAttempts:      ep.MaxAttempts,
 		RateLimitRPS:     ep.RateLimitRPS,
+		HasSigningSecret: ep.SigningSecret != "",
+		EventFilter:      eventFilterPtr(ep.EventFilter),
 		CreatedAt:        ep.CreatedAt,
 		UpdatedAt:        ep.UpdatedAt,
 		DisabledAt:       ep.DisabledAt,
 	}
+}
+
+// eventFilterPtr returns nil when the filter is empty, otherwise a pointer
+// to a copy. This preserves the "omitempty" JSON behavior: an endpoint with
+// no filter should serialize without an event_filter field.
+func eventFilterPtr(f endpoints.EventFilter) *endpoints.EventFilter {
+	if len(f.Sources) == 0 && len(f.EventTypes) == 0 {
+		return nil
+	}
+	return &f
 }
 
 func writeEndpointStoreError(w http.ResponseWriter, err error, op string) {
@@ -391,6 +356,10 @@ func writeEndpointStoreError(w http.ResponseWriter, err error, op string) {
 	case errors.Is(err, endpoints.ErrNameConflict):
 		writeEventJSON(w, http.StatusConflict, map[string]any{
 			"error": "endpoint name already exists",
+		})
+	case errors.Is(err, endpoints.ErrMissingTenant):
+		writeEventJSON(w, http.StatusInternalServerError, map[string]any{
+			"error": "internal error",
 		})
 	default:
 		writeEventJSON(w, http.StatusServiceUnavailable, map[string]any{

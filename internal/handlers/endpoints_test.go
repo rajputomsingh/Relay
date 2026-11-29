@@ -10,8 +10,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rajputomsingh/relay/internal/auth"
 	"github.com/rajputomsingh/relay/internal/endpoints"
+	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+const (
+	testAPIKey   = "test-relay-api-key-that-is-at-least-32-chars"
+	testTenantID = "test-tenant"
 )
 
 type fakeEndpointsStore struct {
@@ -21,6 +28,10 @@ type fakeEndpointsStore struct {
 	updated   endpoints.Endpoint
 	disabled  endpoints.Endpoint
 
+	// lastUpdate captures the most recent Update payload so tests can
+	// assert on pointer fields (e.g. that Enabled arrived non-nil).
+	lastUpdate endpoints.Update
+
 	err error
 }
 
@@ -28,19 +39,24 @@ func (f *fakeEndpointsStore) Create(_ context.Context, ep endpoints.Endpoint) (e
 	if f.err != nil {
 		return endpoints.Endpoint{}, f.err
 	}
+	// Mirror the real store: reject invalid endpoints so handler behavior
+	// does not depend on which store implementation is wired in.
+	if err := ep.Validate(); err != nil {
+		return endpoints.Endpoint{}, err
+	}
 	ep.ID = bson.NewObjectID()
 	f.created = ep
 	return ep, nil
 }
 
-func (f *fakeEndpointsStore) List(_ context.Context) ([]endpoints.Endpoint, error) {
+func (f *fakeEndpointsStore) List(_ context.Context, tenantID string) ([]endpoints.Endpoint, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
 	return f.listItems, nil
 }
 
-func (f *fakeEndpointsStore) Get(_ context.Context, id bson.ObjectID) (endpoints.Endpoint, error) {
+func (f *fakeEndpointsStore) Get(_ context.Context, tenantID string, id bson.ObjectID) (endpoints.Endpoint, error) {
 	if f.err != nil {
 		return endpoints.Endpoint{}, f.err
 	}
@@ -50,7 +66,8 @@ func (f *fakeEndpointsStore) Get(_ context.Context, id bson.ObjectID) (endpoints
 	return f.getItem, nil
 }
 
-func (f *fakeEndpointsStore) Update(_ context.Context, id bson.ObjectID, u endpoints.Update) (endpoints.Endpoint, error) {
+func (f *fakeEndpointsStore) Update(_ context.Context, tenantID string, id bson.ObjectID, u endpoints.Update) (endpoints.Endpoint, error) {
+	f.lastUpdate = u
 	if f.err != nil {
 		return endpoints.Endpoint{}, f.err
 	}
@@ -61,7 +78,7 @@ func (f *fakeEndpointsStore) Update(_ context.Context, id bson.ObjectID, u endpo
 	return ep, nil
 }
 
-func (f *fakeEndpointsStore) Disable(_ context.Context, id bson.ObjectID) (endpoints.Endpoint, error) {
+func (f *fakeEndpointsStore) Disable(_ context.Context, tenantID string, id bson.ObjectID) (endpoints.Endpoint, error) {
 	if f.err != nil {
 		return endpoints.Endpoint{}, f.err
 	}
@@ -72,10 +89,13 @@ func (f *fakeEndpointsStore) Disable(_ context.Context, id bson.ObjectID) (endpo
 	return ep, nil
 }
 
-func newEndpointsTestMux(store endpointsStore) *http.ServeMux {
+func newEndpointsTestMux(store endpointsStore) http.Handler {
 	mux := http.NewServeMux()
 	NewEndpointsHandler(store, testAPIKey).Register(mux)
-	return mux
+	return auth.Middleware(
+		auth.LegacyResolver{Key: testAPIKey, Tenant: tenant.TenantID(testTenantID)},
+		nil,
+	)(mux)
 }
 
 func performEndpointRequest(
@@ -136,14 +156,12 @@ func TestEndpointsMethodNotAllowed(t *testing.T) {
 func TestEndpointsCreateValidation(t *testing.T) {
 	mux := newEndpointsTestMux(&fakeEndpointsStore{})
 
-	// Missing URL.
 	body := `{"name":"billing","max_attempts":8}`
 	rec := performEndpointRequest(mux, http.MethodPost, "/v1/endpoints", body, testAPIKey)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for missing URL, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// Unknown field.
 	body = `{"name":"billing","url":"https://example.com/hook","max_attempts":8,"unexpected":true}`
 	rec = performEndpointRequest(mux, http.MethodPost, "/v1/endpoints", body, testAPIKey)
 	if rec.Code != http.StatusBadRequest {
@@ -180,6 +198,11 @@ func TestEndpointsCreateSuccessDoesNotLeakSecret(t *testing.T) {
 	}
 	if resp.Name != "billing" {
 		t.Fatalf("unexpected name: %q", resp.Name)
+	}
+
+	if store.created.TenantID != testTenantID {
+		t.Fatalf("created endpoint TenantID = %q, want %q",
+			store.created.TenantID, testTenantID)
 	}
 }
 
@@ -257,6 +280,65 @@ func TestEndpointsUpdate(t *testing.T) {
 	)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestEndpointsUpdateEnabled(t *testing.T) {
+	id := bson.NewObjectID()
+
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantPtr bool // whether req.Enabled should be non-nil
+		want    bool // value when wantPtr
+	}{
+		{
+			name:    "enabled false disables",
+			body:    `{"enabled":false}`,
+			wantPtr: true,
+			want:    false,
+		},
+		{
+			name:    "enabled true re-enables",
+			body:    `{"enabled":true}`,
+			wantPtr: true,
+			want:    true,
+		},
+		{
+			name:    "enabled omitted leaves unchanged",
+			body:    `{"name":"renamed"}`,
+			wantPtr: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeEndpointsStore{
+				updated: endpoints.Endpoint{
+					ID:          id,
+					Name:        "billing",
+					URL:         "https://example.com/hook",
+					Enabled:     true,
+					MaxAttempts: 5,
+				},
+			}
+			mux := newEndpointsTestMux(store)
+
+			rec := performEndpointRequest(
+				mux, http.MethodPatch, "/v1/endpoints/"+id.Hex(), tc.body, testAPIKey,
+			)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+			if tc.wantPtr {
+				if store.lastUpdate.Enabled == nil {
+					t.Fatal("req.Enabled = nil; want non-nil")
+				}
+				if *store.lastUpdate.Enabled != tc.want {
+					t.Fatalf("*req.Enabled = %v; want %v", *store.lastUpdate.Enabled, tc.want)
+				}
+			} else if store.lastUpdate.Enabled != nil {
+				t.Fatalf("req.Enabled = %v; want nil", *store.lastUpdate.Enabled)
+			}
+		})
 	}
 }
 

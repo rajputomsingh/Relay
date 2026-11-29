@@ -121,6 +121,31 @@ func (e *Endpoint) Validate() error {
 	return nil
 }
 
+// ApplyEnabledState sets the endpoint's enabled state during creation.
+//
+// A nil pointer means the caller did not specify a state and the endpoint
+// is created enabled (the default). An explicit false stamps DisabledAt
+// so the disable is auditable. An explicit true clears any DisabledAt.
+//
+// The handler calls this after decoding the optional *bool request field.
+// Store.Create also applies the enabled-by-default invariant for callers
+// that construct Endpoint literals directly (tests, fixtures); see the
+// comment there.
+func (e *Endpoint) ApplyEnabledState(enabled *bool) {
+	if enabled == nil {
+		e.Enabled = true
+		e.DisabledAt = nil
+		return
+	}
+	e.Enabled = *enabled
+	if e.Enabled {
+		e.DisabledAt = nil
+		return
+	}
+	now := time.Now().UTC()
+	e.DisabledAt = &now
+}
+
 // Update describes a partial update to an endpoint.
 // Nil fields are left unchanged.
 type Update struct {

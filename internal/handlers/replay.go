@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/lifecycle"
+	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -37,19 +37,10 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	auth := r.Header.Get("Authorization")
-	providedKey := ""
-	if strings.HasPrefix(auth, "Bearer ") {
-		providedKey = strings.TrimPrefix(auth, "Bearer ")
-	}
-
-	if providedKey == "" ||
-		subtle.ConstantTimeCompare(
-			[]byte(providedKey),
-			[]byte(h.apiKey),
-		) != 1 {
+	tid, ok := tenant.FromContext(r.Context())
+	if !ok {
 		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
-			"error": "invalid or missing API key",
+			"error": "tenant context missing",
 		})
 		return
 	}
@@ -87,25 +78,21 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 
-	// Step 1: atomically claim the replay operation. The filter requires:
-	//   - delivery_status == "failed" (the only eligible state), AND
-	//   - no active replay claim (replay_in_flight is absent/false), OR
-	//   - the previous claim is stale (older than 30 seconds).
-	//
-	// This is a compare-and-swap on replay_in_flight. Two concurrent
-	// requests → only one matches; the other sees ErrNoDocuments and
-	// returns 409. A crashed replay whose claim is never released
-	// times out after 30s.
+	// Step 1: atomically claim the replay operation.
+	// The tenant filter prevents another tenant from claiming this event.
 	var parent bson.M
 	err = h.collection.FindOneAndUpdate(
 		ctx,
 		bson.M{
 			"_id":             objectID,
+			"tenant_id":       string(tid),
 			"delivery_status": lifecycle.StatusFailed,
-			"$or": []bson.M{
-				{"replay_in_flight": bson.M{"$exists": false}},
-				{"replay_in_flight": false},
-				{"replay_claimed_at": bson.M{"$lte": now.Add(-30 * time.Second)}},
+			"$or": bson.A{
+				bson.M{"replay_in_flight": bson.M{"$exists": false}},
+				bson.M{"replay_in_flight": false},
+				bson.M{"replay_claimed_at": bson.M{
+					"$lte": now.Add(-30 * time.Second),
+				}},
 			},
 		},
 		bson.M{
@@ -118,6 +105,7 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 		},
 		options.FindOneAndUpdate().SetReturnDocument(options.After),
 	).Decode(&parent)
+
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			writeEventJSON(w, http.StatusConflict, map[string]any{
@@ -125,31 +113,36 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+
 		writeEventJSON(w, http.StatusInternalServerError, map[string]any{
 			"error": "failed to claim replay",
 		})
 		return
 	}
 
-	// Release the claim on every exit path past this point, whether the
-	// requeue succeeds or fails. If the process crashes between claim and
-	// release, the 30-second stale timeout in the filter recovers it.
+	// Release only the claim belonging to this tenant and this
+	// particular replay operation.
 	releaseClaim := func() {
 		releaseCtx, releaseCancel := context.WithTimeout(
-			context.Background(), 3*time.Second,
+			context.Background(),
+			3*time.Second,
 		)
 		defer releaseCancel()
+
 		_, _ = h.collection.UpdateOne(
 			releaseCtx,
 			bson.M{
 				"_id":               objectID,
+				"tenant_id":         string(tid),
 				"replay_in_flight":  true,
 				"replay_claimed_at": now,
 			},
-			bson.M{"$unset": bson.M{
-				"replay_in_flight":  "",
-				"replay_claimed_at": "",
-			}},
+			bson.M{
+				"$unset": bson.M{
+					"replay_in_flight":  "",
+					"replay_claimed_at": "",
+				},
+			},
 		)
 	}
 
@@ -163,12 +156,13 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 		currentCycle = v
 	}
 
-	// Step 2: requeue failed children only.
+	// Step 2: requeue failed deliveries belonging to this tenant only.
 	result, err := h.deliveries.UpdateMany(
 		ctx,
 		bson.M{
-			"event_id": objectID,
-			"status":   "failed",
+			"event_id":  objectID,
+			"tenant_id": string(tid),
+			"status":    "failed",
 		},
 		bson.M{
 			"$set": bson.M{
@@ -203,16 +197,15 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Step 3: aggregator recomputes parent state from child deliveries.
-	// Best-effort: failure here does not fail replay; the reconciler
-	// repairs stale parents on its next pass.
-	_ = h.aggregator.AggregateEvent(ctx, objectID)
+	// Step 3: recompute parent state from child deliveries.
+	// The reconciler repairs state if aggregation fails.
+	_ = h.aggregator.AggregateEvent(ctx, tid, objectID)
 
-	// Release the claim now that the requeue and aggregation are done.
 	releaseClaim()
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
+
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":              "replay_queued",
 		"event_id":            objectID.Hex(),

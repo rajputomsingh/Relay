@@ -7,10 +7,13 @@ import (
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/endpoints"
+	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
+
+const fanoutTestTenant = tenant.TenantID("tenant_test")
 
 // TestDeliveryUniqueKeyShape verifies that the delivery document carries the
 // (event_id, endpoint_id) pair that the unique index relies on.
@@ -139,6 +142,7 @@ func seedFanoutEvent(
 
 	if _, err := events.InsertOne(context.Background(), bson.M{
 		"_id":             eventID,
+		"tenant_id":       string(fanoutTestTenant),
 		"source":          source,
 		"event_type":      eventType,
 		"data":            bson.M{},
@@ -162,6 +166,7 @@ func seedFanoutEndpoint(
 	id := bson.NewObjectID()
 	doc := bson.M{
 		"_id":          id,
+		"tenant_id":    string(fanoutTestTenant),
 		"name":         "ep-" + id.Hex(),
 		"url":          "https://example.invalid/hook",
 		"enabled":      true,
@@ -198,7 +203,7 @@ func TestFanoutZeroMatchingEndpointsRecordsNoDestination(t *testing.T) {
 	// No endpoints seeded — zero matches expected.
 
 	f := NewFanout(events, endpointsCol, deliveries, nil, nil)
-	if err := f.CreateDeliveries(ctx, eventID, "billing", "invoice.paid"); err != nil {
+	if err := f.CreateDeliveries(ctx, fanoutTestTenant, eventID, "billing", "invoice.paid"); err != nil {
 		t.Fatalf("CreateDeliveries returned error for zero-endpoint case: %v", err)
 	}
 
@@ -243,7 +248,7 @@ func TestFanoutMatchingEndpointsRecordsExpectedCount(t *testing.T) {
 	seedFanoutEvent(t, events, eventID, "billing", "invoice.paid")
 
 	f := NewFanout(events, endpointsCol, deliveries, nil, nil)
-	if err := f.CreateDeliveries(ctx, eventID, "billing", "invoice.paid"); err != nil {
+	if err := f.CreateDeliveries(ctx, fanoutTestTenant, eventID, "billing", "invoice.paid"); err != nil {
 		t.Fatalf("CreateDeliveries: %v", err)
 	}
 
@@ -281,10 +286,10 @@ func TestFanoutIdempotentOnRepeatedCall(t *testing.T) {
 	seedFanoutEvent(t, events, eventID, "billing", "invoice.paid")
 
 	f := NewFanout(events, endpointsCol, deliveries, nil, nil)
-	if err := f.CreateDeliveries(ctx, eventID, "billing", "invoice.paid"); err != nil {
+	if err := f.CreateDeliveries(ctx, fanoutTestTenant, eventID, "billing", "invoice.paid"); err != nil {
 		t.Fatalf("first CreateDeliveries: %v", err)
 	}
-	if err := f.CreateDeliveries(ctx, eventID, "billing", "invoice.paid"); err != nil {
+	if err := f.CreateDeliveries(ctx, fanoutTestTenant, eventID, "billing", "invoice.paid"); err != nil {
 		t.Fatalf("second CreateDeliveries: %v", err)
 	}
 
@@ -323,7 +328,7 @@ func TestFanoutRerecordsStatusOnRecovery(t *testing.T) {
 	}
 
 	f := NewFanout(events, endpointsCol, deliveries, nil, nil)
-	if err := f.CreateDeliveries(ctx, eventID, "billing", "invoice.paid"); err != nil {
+	if err := f.CreateDeliveries(ctx, fanoutTestTenant, eventID, "billing", "invoice.paid"); err != nil {
 		t.Fatalf("CreateDeliveries: %v", err)
 	}
 
@@ -334,5 +339,84 @@ func TestFanoutRerecordsStatusOnRecovery(t *testing.T) {
 	if got["fanout_status"] != FanoutStatusCompleted {
 		t.Errorf("fanout_status = %v, want %s (recovery must overwrite)",
 			got["fanout_status"], FanoutStatusCompleted)
+	}
+}
+
+func TestFanoutRejectsEventOwnedByAnotherTenant(t *testing.T) {
+	db := newFanoutTestDB(t, "relay_fanout_cross_tenant")
+	ctx := context.Background()
+
+	events := db.Collection("events")
+	endpointsCol := db.Collection("endpoints")
+	deliveries := db.Collection("deliveries")
+
+	eventID := bson.NewObjectID()
+	foreignTenant := "tenant_foreign"
+
+	// Insert an event owned by another tenant.
+	_, err := events.InsertOne(ctx, bson.M{
+		"_id":             eventID,
+		"tenant_id":       foreignTenant,
+		"source":          "billing",
+		"event_type":      "invoice.paid",
+		"data":            bson.M{},
+		"idempotency_key": "foreign-" + eventID.Hex(),
+		"received_at":     time.Now().UTC(),
+		"status":          "accepted",
+		"delivery_status": "managed",
+		"fanout_status":   FanoutStatusInProgress,
+	})
+	if err != nil {
+		t.Fatalf("insert foreign event: %v", err)
+	}
+
+	// Add an endpoint owned by the requesting tenant.
+	seedFanoutEndpoint(t, endpointsCol, "", "")
+
+	f := NewFanout(events, endpointsCol, deliveries, nil, nil)
+
+	// The caller's tenant must not fan out another tenant's event.
+	err = f.CreateDeliveries(
+		ctx,
+		fanoutTestTenant,
+		eventID,
+		"billing",
+		"invoice.paid",
+	)
+	if err == nil {
+		t.Fatal("expected fanout to reject an event owned by another tenant")
+	}
+
+	// Verify the foreign event's fanout state was not modified.
+	var event bson.M
+	if err := events.FindOne(
+		ctx,
+		bson.M{
+			"_id":       eventID,
+			"tenant_id": foreignTenant,
+		},
+	).Decode(&event); err != nil {
+		t.Fatalf("read foreign event: %v", err)
+	}
+
+	if event["fanout_status"] != FanoutStatusInProgress {
+		t.Errorf(
+			"foreign event fanout_status = %v, want %s",
+			event["fanout_status"],
+			FanoutStatusInProgress,
+		)
+	}
+
+	// Verify that no delivery was created for the foreign event.
+	count, err := deliveries.CountDocuments(
+		ctx,
+		bson.M{"event_id": eventID},
+	)
+	if err != nil {
+		t.Fatalf("count deliveries: %v", err)
+	}
+
+	if count != 0 {
+		t.Errorf("deliveries = %d, want 0", count)
 	}
 }

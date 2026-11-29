@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/delivery"
+	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -28,6 +29,7 @@ type fakeInspectionStore struct {
 func (f *fakeInspectionStore) GetEvent(
 	_ context.Context,
 	id bson.ObjectID,
+	_ string,
 ) (eventInspectionRecord, error) {
 	if f.eventErr != nil {
 		return eventInspectionRecord{}, f.eventErr
@@ -41,6 +43,7 @@ func (f *fakeInspectionStore) GetEvent(
 func (f *fakeInspectionStore) ListAttempts(
 	_ context.Context,
 	_ bson.ObjectID,
+	_ string,
 	limit int,
 	cursor *attemptCursor,
 ) ([]delivery.Attempt, error) {
@@ -61,6 +64,7 @@ func (f *fakeInspectionStore) ListAttempts(
 func (f *fakeInspectionStore) ListDeliveries(
 	_ context.Context,
 	_ bson.ObjectID,
+	_ string,
 ) ([]deliveryState, error) {
 	if f.deliveriesErr != nil {
 		return nil, f.deliveriesErr
@@ -81,9 +85,17 @@ func newInspectionRequest(
 	apiKey string,
 ) *http.Request {
 	request := httptest.NewRequest(method, path, nil)
+
 	if apiKey != "" {
 		request.Header.Set("Authorization", "Bearer "+apiKey)
+
+		// Simulate trusted authentication middleware injecting tenant context.
+		request = request.WithContext(tenant.WithTenant(
+			request.Context(),
+			tenant.TenantID("inspection-test-tenant"),
+		))
 	}
+
 	return request
 }
 
@@ -165,6 +177,35 @@ func TestInspectionGetEventUnauthorized(t *testing.T) {
 
 	if recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", recorder.Code)
+	}
+}
+
+func TestInspectionRejectsMissingTenant(t *testing.T) {
+	id := bson.NewObjectID()
+
+	handler := newInspectionTestHandler(&fakeInspectionStore{
+		event: eventInspectionRecord{ID: id},
+	})
+
+	mux := http.NewServeMux()
+	handler.Register(mux)
+
+	request := httptest.NewRequest(
+		http.MethodGet,
+		"/v1/events/"+id.Hex(),
+		nil,
+	)
+	request.Header.Set("Authorization", "Bearer "+testAPIKey)
+
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf(
+			"expected 401, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
 	}
 }
 
@@ -439,6 +480,7 @@ func TestInspectionDeliveriesUnauthorized(t *testing.T) {
 	handler := newInspectionTestHandler(&fakeInspectionStore{
 		event: eventInspectionRecord{ID: eventID},
 	})
+
 	mux := http.NewServeMux()
 	handler.Register(mux)
 
