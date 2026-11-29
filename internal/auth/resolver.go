@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/tenant"
@@ -16,6 +17,7 @@ import (
 var (
 	ErrInvalidKey    = errors.New("auth: invalid key")
 	ErrRevokedKey    = errors.New("auth: revoked key")
+	ErrExpiredKey    = errors.New("auth: expired key")
 	ErrUnresolvedTen = errors.New("auth: key has no tenant mapping")
 )
 
@@ -38,7 +40,7 @@ func (r LegacyResolver) Resolve(_ context.Context, presented string) (tenant.Ten
 	if subtle.ConstantTimeCompare([]byte(presented), []byte(r.Key)) != 1 {
 		return "", ErrInvalidKey
 	}
-	if r.Tenant == "" {
+	if strings.TrimSpace(string(r.Tenant)) == "" {
 		return "", ErrUnresolvedTen
 	}
 	return r.Tenant, nil
@@ -49,28 +51,57 @@ type MongoResolver struct {
 	Coll *mongo.Collection
 }
 
-func (m MongoResolver) Resolve(ctx context.Context, presented string) (tenant.TenantID, error) {
+func (m MongoResolver) Resolve(
+	ctx context.Context,
+	presented string,
+) (tenant.TenantID, error) {
+	if m.Coll == nil {
+		return "", ErrAPIKeyStoreUnavailable
+	}
+
+	if strings.TrimSpace(presented) == "" {
+		return "", ErrInvalidKey
+	}
+
 	sum := sha256.Sum256([]byte(presented))
 	hash := hex.EncodeToString(sum[:])
 
-	var doc struct {
-		TenantID  string     `bson:"tenant_id"`
-		RevokedAt *time.Time `bson:"revoked_at"`
-	}
-	err := m.Coll.FindOne(ctx, bson.M{"key_hash": hash}).Decode(&doc)
+	var doc apiKeyDocument
+	err := m.Coll.FindOne(
+		ctx,
+		bson.M{"key_hash": hash},
+	).Decode(&doc)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return "", ErrInvalidKey
 	}
 	if err != nil {
 		return "", err
 	}
+
+	return tenantFromAPIKeyDocument(doc, time.Now().UTC())
+}
+
+// tenantFromAPIKeyDocument validates the lifecycle state and tenant mapping
+// of a persisted API key. Keeping this separate makes expiration and
+// revocation rules deterministic and straightforward to unit test.
+func tenantFromAPIKeyDocument(
+	doc apiKeyDocument,
+	now time.Time,
+) (tenant.TenantID, error) {
 	if doc.RevokedAt != nil {
 		return "", ErrRevokedKey
 	}
-	if doc.TenantID == "" {
+
+	if doc.ExpiresAt != nil && !doc.ExpiresAt.After(now) {
+		return "", ErrExpiredKey
+	}
+
+	tenantID := strings.TrimSpace(doc.TenantID)
+	if tenantID == "" {
 		return "", ErrUnresolvedTen
 	}
-	return tenant.TenantID(doc.TenantID), nil
+
+	return tenant.TenantID(tenantID), nil
 }
 
 // ChainResolver tries resolvers in order; returns the first success,
