@@ -341,3 +341,82 @@ func TestFanoutRerecordsStatusOnRecovery(t *testing.T) {
 			got["fanout_status"], FanoutStatusCompleted)
 	}
 }
+
+func TestFanoutRejectsEventOwnedByAnotherTenant(t *testing.T) {
+	db := newFanoutTestDB(t, "relay_fanout_cross_tenant")
+	ctx := context.Background()
+
+	events := db.Collection("events")
+	endpointsCol := db.Collection("endpoints")
+	deliveries := db.Collection("deliveries")
+
+	eventID := bson.NewObjectID()
+	foreignTenant := "tenant_foreign"
+
+	// Insert an event owned by another tenant.
+	_, err := events.InsertOne(ctx, bson.M{
+		"_id":             eventID,
+		"tenant_id":       foreignTenant,
+		"source":          "billing",
+		"event_type":      "invoice.paid",
+		"data":            bson.M{},
+		"idempotency_key": "foreign-" + eventID.Hex(),
+		"received_at":     time.Now().UTC(),
+		"status":          "accepted",
+		"delivery_status": "managed",
+		"fanout_status":   FanoutStatusInProgress,
+	})
+	if err != nil {
+		t.Fatalf("insert foreign event: %v", err)
+	}
+
+	// Add an endpoint owned by the requesting tenant.
+	seedFanoutEndpoint(t, endpointsCol, "", "")
+
+	f := NewFanout(events, endpointsCol, deliveries, nil, nil)
+
+	// The caller's tenant must not fan out another tenant's event.
+	err = f.CreateDeliveries(
+		ctx,
+		fanoutTestTenant,
+		eventID,
+		"billing",
+		"invoice.paid",
+	)
+	if err == nil {
+		t.Fatal("expected fanout to reject an event owned by another tenant")
+	}
+
+	// Verify the foreign event's fanout state was not modified.
+	var event bson.M
+	if err := events.FindOne(
+		ctx,
+		bson.M{
+			"_id":       eventID,
+			"tenant_id": foreignTenant,
+		},
+	).Decode(&event); err != nil {
+		t.Fatalf("read foreign event: %v", err)
+	}
+
+	if event["fanout_status"] != FanoutStatusInProgress {
+		t.Errorf(
+			"foreign event fanout_status = %v, want %s",
+			event["fanout_status"],
+			FanoutStatusInProgress,
+		)
+	}
+
+	// Verify that no delivery was created for the foreign event.
+	count, err := deliveries.CountDocuments(
+		ctx,
+		bson.M{"event_id": eventID},
+	)
+	if err != nil {
+		t.Fatalf("count deliveries: %v", err)
+	}
+
+	if count != 0 {
+		t.Errorf("deliveries = %d, want 0", count)
+	}
+}

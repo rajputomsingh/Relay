@@ -5,9 +5,8 @@ import "testing"
 func TestRequiredIndexesContainsTenantIndexes(t *testing.T) {
 	tests := map[string][]string{
 		"endpoints": {
-			"idx_endpoint_tenant_name",
-			"idx_endpoint_tenant_enabled",
-		},
+			"uniq_endpoint_tenant_name",
+			"idx_endpoint_tenant_enabled"},
 		"events": {
 			"idx_event_tenant_received",
 		},

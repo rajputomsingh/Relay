@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/delivery"
+	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -28,9 +29,9 @@ const (
 var errInspectionNotFound = errors.New("event not found")
 
 type inspectionStore interface {
-	GetEvent(context.Context, bson.ObjectID) (eventInspectionRecord, error)
-	ListAttempts(context.Context, bson.ObjectID, int, *attemptCursor) ([]delivery.Attempt, error)
-	ListDeliveries(context.Context, bson.ObjectID) ([]deliveryState, error)
+	GetEvent(context.Context, bson.ObjectID, string) (eventInspectionRecord, error)
+	ListAttempts(context.Context, bson.ObjectID, string, int, *attemptCursor) ([]delivery.Attempt, error)
+	ListDeliveries(context.Context, bson.ObjectID, string) ([]deliveryState, error)
 }
 
 type mongoInspectionStore struct {
@@ -177,13 +178,25 @@ func (h *InspectionHandler) authorized(w http.ResponseWriter, r *http.Request) b
 	return true
 }
 
+// inspectionTenantID retrieves the tenant identity injected by trusted
+// authentication middleware. Tenant identity is never accepted from
+// request headers, query parameters, or request bodies.
+func inspectionTenantID(r *http.Request) (string, bool) {
+	tid, ok := tenant.FromContext(r.Context())
+	if !ok || strings.TrimSpace(string(tid)) == "" {
+		return "", false
+	}
+
+	return string(tid), true
+}
+
 func parseEventID(r *http.Request) (bson.ObjectID, error) {
 	return bson.ObjectIDFromHex(r.PathValue("id"))
 }
 
 // getEvent godoc
 // @Summary      Inspect an event
-// @Description  Returns the current state of an event, including its parent delivery_status derived by the lifecycle aggregator.
+// @Description  Returns the current state of an event for the authenticated tenant.
 // @Tags         events
 // @Produce      json
 // @Security     ApiKeyAuth
@@ -199,6 +212,14 @@ func (h *InspectionHandler) getEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tenantID, ok := inspectionTenantID(r)
+	if !ok {
+		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": "unauthorized",
+		})
+		return
+	}
+
 	id, err := parseEventID(r)
 	if err != nil {
 		writeEventJSON(w, http.StatusBadRequest, map[string]any{
@@ -210,7 +231,7 @@ func (h *InspectionHandler) getEvent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), inspectionTimeout)
 	defer cancel()
 
-	event, err := h.store.GetEvent(ctx, id)
+	event, err := h.store.GetEvent(ctx, id, tenantID)
 	if errors.Is(err, errInspectionNotFound) {
 		writeEventJSON(w, http.StatusNotFound, map[string]any{
 			"error": "event not found",
@@ -244,7 +265,7 @@ func (h *InspectionHandler) getEvent(w http.ResponseWriter, r *http.Request) {
 
 // getAttempts godoc
 // @Summary      List delivery attempts
-// @Description  Returns the attempt history for an event, newest first.
+// @Description  Returns the attempt history for an event belonging to the authenticated tenant.
 // @Tags         events
 // @Produce      json
 // @Security     ApiKeyAuth
@@ -260,6 +281,14 @@ func (h *InspectionHandler) getEvent(w http.ResponseWriter, r *http.Request) {
 // @Router       /v1/events/{id}/attempts [get]
 func (h *InspectionHandler) getAttempts(w http.ResponseWriter, r *http.Request) {
 	if !h.authorized(w, r) {
+		return
+	}
+
+	tenantID, ok := inspectionTenantID(r)
+	if !ok {
+		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": "unauthorized",
+		})
 		return
 	}
 
@@ -290,7 +319,7 @@ func (h *InspectionHandler) getAttempts(w http.ResponseWriter, r *http.Request) 
 	ctx, cancel := context.WithTimeout(r.Context(), inspectionTimeout)
 	defer cancel()
 
-	if _, err := h.store.GetEvent(ctx, id); err != nil {
+	if _, err := h.store.GetEvent(ctx, id, tenantID); err != nil {
 		if errors.Is(err, errInspectionNotFound) {
 			writeEventJSON(w, http.StatusNotFound, map[string]any{
 				"error": "event not found",
@@ -305,7 +334,7 @@ func (h *InspectionHandler) getAttempts(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	attempts, err := h.store.ListAttempts(ctx, id, limit+1, cursor)
+	attempts, err := h.store.ListAttempts(ctx, id, tenantID, limit+1, cursor)
 	if err != nil {
 		log.Printf("attempt history query failed: %v", err)
 		writeEventJSON(w, http.StatusServiceUnavailable, map[string]any{
@@ -362,7 +391,7 @@ func (h *InspectionHandler) getAttempts(w http.ResponseWriter, r *http.Request) 
 
 // getDeliveries godoc
 // @Summary      List deliveries for an event
-// @Description  Returns the current delivery records for an event, one per endpoint.
+// @Description  Returns delivery records for an event belonging to the authenticated tenant.
 // @Tags         events
 // @Produce      json
 // @Security     ApiKeyAuth
@@ -378,6 +407,14 @@ func (h *InspectionHandler) getDeliveries(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	tenantID, ok := inspectionTenantID(r)
+	if !ok {
+		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": "unauthorized",
+		})
+		return
+	}
+
 	id, err := parseEventID(r)
 	if err != nil {
 		writeEventJSON(w, http.StatusBadRequest, map[string]any{
@@ -389,7 +426,7 @@ func (h *InspectionHandler) getDeliveries(w http.ResponseWriter, r *http.Request
 	ctx, cancel := context.WithTimeout(r.Context(), inspectionTimeout)
 	defer cancel()
 
-	if _, err := h.store.GetEvent(ctx, id); err != nil {
+	if _, err := h.store.GetEvent(ctx, id, tenantID); err != nil {
 		if errors.Is(err, errInspectionNotFound) {
 			writeEventJSON(w, http.StatusNotFound, map[string]any{
 				"error": "event not found",
@@ -404,7 +441,7 @@ func (h *InspectionHandler) getDeliveries(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	deliveries, err := h.store.ListDeliveries(ctx, id)
+	deliveries, err := h.store.ListDeliveries(ctx, id, tenantID)
 	if err != nil {
 		log.Printf("delivery state query failed: %v", err)
 		writeEventJSON(w, http.StatusServiceUnavailable, map[string]any{
@@ -441,10 +478,15 @@ func (h *InspectionHandler) getDeliveries(w http.ResponseWriter, r *http.Request
 func (s *mongoInspectionStore) GetEvent(
 	ctx context.Context,
 	id bson.ObjectID,
+	tenantID string,
 ) (eventInspectionRecord, error) {
 	var event eventInspectionRecord
 
-	err := s.events.FindOne(ctx, bson.M{"_id": id}).Decode(&event)
+	err := s.events.FindOne(ctx, bson.M{
+		"_id":       id,
+		"tenant_id": tenantID,
+	}).Decode(&event)
+
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return eventInspectionRecord{}, errInspectionNotFound
 	}
@@ -458,10 +500,14 @@ func (s *mongoInspectionStore) GetEvent(
 func (s *mongoInspectionStore) ListAttempts(
 	ctx context.Context,
 	eventID bson.ObjectID,
+	tenantID string,
 	limit int,
 	cursor *attemptCursor,
 ) ([]delivery.Attempt, error) {
-	filter := bson.M{"event_id": eventID}
+	filter := bson.M{
+		"event_id":  eventID,
+		"tenant_id": tenantID,
+	}
 
 	if cursor != nil {
 		filter["$or"] = bson.A{
@@ -509,10 +555,14 @@ func (s *mongoInspectionStore) ListAttempts(
 func (s *mongoInspectionStore) ListDeliveries(
 	ctx context.Context,
 	eventID bson.ObjectID,
+	tenantID string,
 ) ([]deliveryState, error) {
 	rows, err := s.deliveries.Find(
 		ctx,
-		bson.M{"event_id": eventID},
+		bson.M{
+			"event_id":  eventID,
+			"tenant_id": tenantID,
+		},
 		options.Find().SetSort(
 			bson.D{{Key: "updated_at", Value: -1}},
 		),
@@ -534,6 +584,7 @@ func (s *mongoInspectionStore) ListDeliveries(
 		}
 		result = append(result, d)
 	}
+
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate deliveries: %w", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
@@ -29,6 +30,12 @@ func serveEventListIntegrationRequest(
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
+	// Simulate the trusted tenant context normally injected by auth middleware.
+	req = req.WithContext(tenant.WithTenant(
+		req.Context(),
+		tenant.TenantID(eventListTestTenantID),
+	))
+
 	recorder := httptest.NewRecorder()
 	mux.ServeHTTP(recorder, req)
 	return recorder
@@ -48,6 +55,7 @@ func insertEventListFixture(
 
 	_, err := collection.InsertOne(ctx, bson.M{
 		"_id":               id,
+		"tenant_id":         eventListTestTenantID,
 		"source":            "event-list-test",
 		"event_type":        "test.created",
 		"data":              bson.M{"test": true},

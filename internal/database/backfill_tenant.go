@@ -3,35 +3,80 @@ package database
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
-// BackfillLegacyTenant stamps tenant_id on pre-existing documents that
-// lack it. Single-tenant deployments map all legacy data to legacyTenant.
-// Idempotent: only matches docs where tenant_id is absent.
+// BackfillLegacyTenant assigns legacyTenant to documents that do not yet
+// have a usable tenant_id.
+//
+// This migration is intended for deployments that previously operated as
+// a single tenant. It must not be used to assign ownership in a database
+// that already contains data belonging to multiple tenants.
+//
+// The operation is idempotent: documents with a non-empty tenant_id are
+// left unchanged.
 func BackfillLegacyTenant(
 	ctx context.Context,
 	db *mongo.Database,
 	legacyTenant string,
 ) error {
-	if legacyTenant == "" {
-		return fmt.Errorf("backfill: legacyTenant is required")
+	if db == nil {
+		return fmt.Errorf("backfill: database is required")
 	}
-	for _, coll := range []string{
+
+	legacyTenant = strings.TrimSpace(legacyTenant)
+	if legacyTenant == "" {
+		return fmt.Errorf("backfill: legacy tenant ID is required")
+	}
+
+	collections := []string{
 		"events",
+		"endpoints",
 		"deliveries",
 		"delivery_attempts",
-	} {
-		_, err := db.Collection(coll).UpdateMany(
+	}
+
+	filter := bson.M{
+		"$nor": bson.A{
+			bson.M{
+				"tenant_id": bson.M{
+					"$type":  "string",
+					"$regex": "\\S",
+				},
+			},
+		},
+	}
+	update := bson.M{
+		"$set": bson.M{
+			"tenant_id": legacyTenant,
+		},
+	}
+
+	for _, collectionName := range collections {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf(
+				"backfill %s: context cancelled: %w",
+				collectionName,
+				err,
+			)
+		}
+
+		_, err := db.Collection(collectionName).UpdateMany(
 			ctx,
-			bson.M{"tenant_id": bson.M{"$exists": false}},
-			bson.M{"$set": bson.M{"tenant_id": legacyTenant}},
+			filter,
+			update,
 		)
 		if err != nil {
-			return fmt.Errorf("backfill %s: %w", coll, err)
+			return fmt.Errorf(
+				"backfill %s: %w",
+				collectionName,
+				err,
+			)
 		}
 	}
+
 	return nil
 }

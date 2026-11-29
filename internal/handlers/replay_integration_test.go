@@ -37,6 +37,7 @@ func connectTestDB(t *testing.T, dbName string) (*mongo.Client, *mongo.Database)
 	if err != nil {
 		t.Fatalf("connect mongo: %v", err)
 	}
+
 	if err := client.Ping(ctx, nil); err != nil {
 		_ = client.Disconnect(ctx)
 		t.Fatalf("ping mongo: %v", err)
@@ -136,6 +137,7 @@ func newReplayFixture(
 		}); err != nil {
 			t.Fatalf("seed delivered endpoint: %v", err)
 		}
+
 		if _, err := deliveries.InsertOne(ctx, bson.M{
 			"_id":          bson.NewObjectID(),
 			"tenant_id":    testTenantID,
@@ -197,17 +199,24 @@ func newReplayFixture(
 
 func (f *replayFixture) serveReplay(t *testing.T) *httptest.ResponseRecorder {
 	t.Helper()
+
 	mux := http.NewServeMux()
 	f.handler.Register(mux)
+
 	req := httptest.NewRequest(
 		http.MethodPost,
 		"/v1/events/"+f.eventID.Hex()+"/replay",
 		nil,
 	)
 	req.Header.Set("Authorization", "Bearer "+testAPIKey)
-	req = req.WithContext(tenant.WithTenant(req.Context(), tenant.TenantID(testTenantID)))
+	req = req.WithContext(tenant.WithTenant(
+		req.Context(),
+		tenant.TenantID(testTenantID),
+	))
+
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
+
 	return rec
 }
 
@@ -224,19 +233,22 @@ func TestReplayRequeuesFailedChildrenOnly(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
+
 	if n, _ := resp["deliveries_requeued"].(float64); int(n) != 1 {
 		t.Errorf("deliveries_requeued = %v, want 1", resp["deliveries_requeued"])
 	}
 
 	deliveredCount, _ := f.deliveries.CountDocuments(ctx, bson.M{
-		"event_id": f.eventID, "status": "delivered",
+		"event_id": f.eventID,
+		"status":   "delivered",
 	})
 	if deliveredCount != 2 {
 		t.Errorf("delivered children = %d, want 2 (untouched)", deliveredCount)
 	}
 
 	pendingCount, _ := f.deliveries.CountDocuments(ctx, bson.M{
-		"event_id": f.eventID, "status": "pending",
+		"event_id": f.eventID,
+		"status":   "pending",
 	})
 	if pendingCount != 1 {
 		t.Errorf("pending children = %d, want 1", pendingCount)
@@ -244,13 +256,16 @@ func TestReplayRequeuesFailedChildrenOnly(t *testing.T) {
 
 	var child bson.M
 	if err := f.deliveries.FindOne(ctx, bson.M{
-		"event_id": f.eventID, "status": "pending",
+		"event_id": f.eventID,
+		"status":   "pending",
 	}).Decode(&child); err != nil {
 		t.Fatalf("read pending child: %v", err)
 	}
+
 	if got, _ := child["replay_cycle"].(int32); got != 1 {
 		t.Errorf("child replay_cycle = %v, want 1", got)
 	}
+
 	if got, _ := child["attempts"].(int32); got != 0 {
 		t.Errorf("child attempts = %v, want 0 (reset)", got)
 	}
@@ -259,10 +274,12 @@ func TestReplayRequeuesFailedChildrenOnly(t *testing.T) {
 	if err := f.events.FindOne(ctx, bson.M{"_id": f.eventID}).Decode(&parent); err != nil {
 		t.Fatalf("read parent: %v", err)
 	}
+
 	status, _ := parent["delivery_status"].(string)
 	if status != lifecycle.StatusProcessing && status != lifecycle.StatusPending {
 		t.Errorf("parent status = %q, want processing or pending", status)
 	}
+
 	if got, _ := parent["replay_count"].(int32); got != 1 {
 		t.Errorf("replay_count = %v, want 1", got)
 	}
@@ -286,7 +303,8 @@ func TestReplayEndToEndDeliversRequeuedChildren(t *testing.T) {
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		delivered, _ := f.deliveries.CountDocuments(ctx, bson.M{
-			"event_id": f.eventID, "status": "delivered",
+			"event_id": f.eventID,
+			"status":   "delivered",
 		})
 		if delivered == 2 {
 			break
@@ -298,7 +316,8 @@ func TestReplayEndToEndDeliversRequeuedChildren(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	delivered, _ := f.deliveries.CountDocuments(ctx, bson.M{
-		"event_id": f.eventID, "status": "delivered",
+		"event_id": f.eventID,
+		"status":   "delivered",
 	})
 	if delivered != 2 {
 		t.Fatalf("delivered = %d, want 2 (one pre-existing + one replayed)", delivered)
@@ -308,6 +327,7 @@ func TestReplayEndToEndDeliversRequeuedChildren(t *testing.T) {
 	if err := f.events.FindOne(ctx, bson.M{"_id": f.eventID}).Decode(&parent); err != nil {
 		t.Fatalf("read parent: %v", err)
 	}
+
 	if got := parent["delivery_status"]; got != lifecycle.StatusDelivered {
 		t.Errorf("parent status = %v, want delivered", got)
 	}
@@ -332,6 +352,7 @@ func TestReplayRejectsIneligibleStates(t *testing.T) {
 			); err != nil {
 				t.Fatalf("set status: %v", err)
 			}
+
 			rec := f.serveReplay(t)
 			if rec.Code != http.StatusConflict {
 				t.Errorf("expected 409 for %s, got %d", status, rec.Code)
@@ -351,9 +372,11 @@ func TestReplayConcurrentRequestsHaveOneWinner(t *testing.T) {
 
 	for i := 0; i < requestCount; i++ {
 		wg.Add(1)
+
 		go func() {
 			defer wg.Done()
 			<-start
+
 			rec := f.serveReplay(t)
 			statuses <- rec.Code
 		}()
@@ -365,6 +388,7 @@ func TestReplayConcurrentRequestsHaveOneWinner(t *testing.T) {
 
 	accepted := 0
 	conflicts := 0
+
 	for s := range statuses {
 		switch s {
 		case http.StatusAccepted:
@@ -384,7 +408,71 @@ func TestReplayConcurrentRequestsHaveOneWinner(t *testing.T) {
 	if err := f.events.FindOne(ctx, bson.M{"_id": f.eventID}).Decode(&parent); err != nil {
 		t.Fatalf("read parent: %v", err)
 	}
+
 	if got, _ := parent["replay_count"].(int32); got != 1 {
 		t.Errorf("replay_count = %v, want exactly 1 (one winner)", got)
+	}
+}
+
+// TestReplayRejectsEventOwnedByAnotherTenant verifies that a tenant
+// cannot replay an event belonging to a different tenant.
+//
+// The event is deliberately reassigned to a foreign tenant while the
+// request continues to carry the authenticated test tenant context.
+func TestReplayRejectsEventOwnedByAnotherTenant(t *testing.T) {
+	f := newReplayFixture(t, "relay_replay_cross_tenant", 0, 1)
+	ctx := context.Background()
+
+	foreignTenant := "tenant_foreign"
+
+	if _, err := f.events.UpdateOne(
+		ctx,
+		bson.M{"_id": f.eventID},
+		bson.M{"$set": bson.M{"tenant_id": foreignTenant}},
+	); err != nil {
+		t.Fatalf("assign event to foreign tenant: %v", err)
+	}
+
+	rec := f.serveReplay(t)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf(
+			"expected 409 when replaying another tenant's event, got %d: %s",
+			rec.Code,
+			rec.Body.String(),
+		)
+	}
+
+	// The failed delivery must remain untouched.
+	failedCount, err := f.deliveries.CountDocuments(ctx, bson.M{
+		"event_id":  f.eventID,
+		"tenant_id": testTenantID,
+		"status":    "failed",
+	})
+	if err != nil {
+		t.Fatalf("count failed deliveries: %v", err)
+	}
+
+	if failedCount != 1 {
+		t.Errorf("failed deliveries = %d, want 1 (unchanged)", failedCount)
+	}
+
+	// The foreign event must not have acquired a replay claim.
+	var event bson.M
+	if err := f.events.FindOne(ctx, bson.M{
+		"_id": f.eventID,
+	}).Decode(&event); err != nil {
+		t.Fatalf("read foreign event: %v", err)
+	}
+
+	if _, exists := event["replay_in_flight"]; exists {
+		t.Error("foreign event should not have a replay claim")
+	}
+
+	if _, exists := event["replay_claimed_at"]; exists {
+		t.Error("foreign event should not have a replay claim timestamp")
+	}
+
+	if got, _ := event["replay_count"].(int32); got != 0 {
+		t.Errorf("foreign event replay_count = %v, want 0", got)
 	}
 }

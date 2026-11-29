@@ -24,7 +24,15 @@ func NewStore(db *mongo.Database) *Store {
 	}
 }
 
-// EventRecord represents the minimal event data needed to re-trigger fan-out.
+// validTenantFilter matches only non-empty, non-whitespace tenant IDs.
+func validTenantFilter() bson.M {
+	return bson.M{
+		"$type":  "string",
+		"$regex": "\\S",
+	}
+}
+
+// EventRecord represents the minimal event data needed by the reconciler.
 type EventRecord struct {
 	ID        bson.ObjectID `bson:"_id"`
 	TenantID  string        `bson:"tenant_id"`
@@ -32,18 +40,24 @@ type EventRecord struct {
 	EventType string        `bson:"event_type"`
 }
 
-// FindOrphanedEvents returns events older than the threshold that have no
-// deliveries AND no fan-out metadata recorded.
-func (s *Store) FindOrphanedEvents(ctx context.Context, threshold time.Time) ([]EventRecord, error) {
+// FindOrphanedEvents returns old events with no deliveries
+// and no fan-out metadata recorded.
+func (s *Store) FindOrphanedEvents(
+	ctx context.Context,
+	threshold time.Time,
+) ([]EventRecord, error) {
 	pipeline := mongo.Pipeline{
 		bson.D{{Key: "$match", Value: bson.M{
 			"received_at":   bson.M{"$lt": threshold},
 			"fanout_status": bson.M{"$exists": false},
-			"tenant_id":     bson.M{"$exists": true, "$ne": ""},
+			"tenant_id":     validTenantFilter(),
 		}}},
 		bson.D{{Key: "$lookup", Value: bson.M{
 			"from": "deliveries",
-			"let":  bson.M{"eventID": "$_id", "tenantID": "$tenant_id"},
+			"let": bson.M{
+				"eventID":  "$_id",
+				"tenantID": "$tenant_id",
+			},
 			"pipeline": mongo.Pipeline{
 				bson.D{{Key: "$match", Value: bson.M{
 					"$expr": bson.M{"$and": bson.A{
@@ -58,6 +72,7 @@ func (s *Store) FindOrphanedEvents(ctx context.Context, threshold time.Time) ([]
 			"matching_deliveries": bson.M{"$size": 0},
 		}}},
 		bson.D{{Key: "$project", Value: bson.M{
+			"_id":        1,
 			"source":     1,
 			"event_type": 1,
 			"tenant_id":  1,
@@ -83,12 +98,15 @@ func (s *Store) FindOrphanedEvents(ctx context.Context, threshold time.Time) ([]
 }
 
 // FindIncompleteFanout returns events whose fan-out is incomplete:
-//   - fanout_status == "incomplete" (some delivery upserts failed), or
+//   - fanout_status == "incomplete"
 //   - fanout_status == "in_progress" and received_at is older than threshold
-func (s *Store) FindIncompleteFanout(ctx context.Context, threshold time.Time) ([]EventRecord, error) {
+func (s *Store) FindIncompleteFanout(
+	ctx context.Context,
+	threshold time.Time,
+) ([]EventRecord, error) {
 	pipeline := mongo.Pipeline{
 		bson.D{{Key: "$match", Value: bson.M{
-			"tenant_id": bson.M{"$exists": true, "$ne": ""},
+			"tenant_id": validTenantFilter(),
 			"$or": bson.A{
 				bson.M{"fanout_status": "incomplete"},
 				bson.M{
@@ -98,6 +116,7 @@ func (s *Store) FindIncompleteFanout(ctx context.Context, threshold time.Time) (
 			},
 		}}},
 		bson.D{{Key: "$project", Value: bson.M{
+			"_id":        1,
 			"source":     1,
 			"event_type": 1,
 			"tenant_id":  1,
@@ -122,13 +141,21 @@ func (s *Store) FindIncompleteFanout(ctx context.Context, threshold time.Time) (
 	return events, nil
 }
 
-// ResetExpiredLeases atomically transitions processing deliveries whose
-// lease has expired back to pending.
-func (s *Store) ResetExpiredLeases(ctx context.Context, now time.Time) (int64, error) {
+// ResetExpiredLeases resets expired processing deliveries to pending.
+//
+// The reconciler is a system-level worker and intentionally processes
+// eligible deliveries across tenants. Records without a valid tenant ID
+// are excluded.
+func (s *Store) ResetExpiredLeases(
+	ctx context.Context,
+	now time.Time,
+) (int64, error) {
 	filter := bson.M{
+		"tenant_id":   validTenantFilter(),
 		"status":      "processing",
 		"lease_until": bson.M{"$lte": now},
 	}
+
 	update := bson.M{
 		"$set": bson.M{
 			"status":     "pending",
@@ -148,40 +175,27 @@ func (s *Store) ResetExpiredLeases(ctx context.Context, now time.Time) (int64, e
 	return result.ModifiedCount, nil
 }
 
-// FindStaleParentStates returns event IDs whose delivery_status disagrees
-// with their child delivery states. The caller is expected to invoke the
-// lifecycle aggregator for each returned event.
-//
-// A parent is stale when:
-//   - delivery_status is pending, processing, or managed, but every
-//     applicable delivery is terminal (delivered or failed); OR
-//   - delivery_status is delivered but at least one child is failed; OR
-//   - delivery_status is failed but every child is delivered.
-//
-// Events with fanout_status in_progress or incomplete are skipped: the
-// fan-out recovery step handles them first. Events with delivery_status
-// "disabled" or "no_destination" are excluded — terminal and independent
-// of child deliveries.
-//
-// Only events whose received_at is older than (now - 1m) are considered,
-// to avoid racing with freshly ingested events whose fan-out has not yet
-// completed.
+// FindStaleParentStates returns events whose delivery_status disagrees
+// with their child delivery states.
 func (s *Store) FindStaleParentStates(
 	ctx context.Context,
 	now time.Time,
 ) ([]EventRecord, error) {
-	cutoff := now.Add(-1 * time.Minute)
+	cutoff := now.Add(-time.Minute)
 
 	pipeline := mongo.Pipeline{
 		bson.D{{Key: "$match", Value: bson.M{
 			"received_at":     bson.M{"$lt": cutoff},
 			"delivery_status": bson.M{"$nin": []string{"disabled", "no_destination"}},
 			"fanout_status":   "completed",
-			"tenant_id":       bson.M{"$exists": true, "$ne": ""},
+			"tenant_id":       validTenantFilter(),
 		}}},
 		bson.D{{Key: "$lookup", Value: bson.M{
 			"from": "deliveries",
-			"let":  bson.M{"eventID": "$_id", "tenantID": "$tenant_id"},
+			"let": bson.M{
+				"eventID":  "$_id",
+				"tenantID": "$tenant_id",
+			},
 			"pipeline": mongo.Pipeline{
 				bson.D{{Key: "$match", Value: bson.M{
 					"$expr": bson.M{"$and": bson.A{
@@ -231,7 +245,10 @@ func (s *Store) FindStaleParentStates(
 				}},
 			}},
 		}}},
-		bson.D{{Key: "$project", Value: bson.M{"_id": 1, "tenant_id": 1}}},
+		bson.D{{Key: "$project", Value: bson.M{
+			"_id":       1,
+			"tenant_id": 1,
+		}}},
 	}
 
 	cursor, err := s.eventsCol.Aggregate(ctx, pipeline)
@@ -252,6 +269,7 @@ func (s *Store) FindStaleParentStates(
 		}
 		records = append(records, row)
 	}
+
 	if err := cursor.Err(); err != nil {
 		return nil, fmt.Errorf("iterate stale parent states: %w", err)
 	}

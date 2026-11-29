@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -114,6 +115,7 @@ func decodeEventListCursor(value string) (*eventListCursor, error) {
 	if cursor.ReceivedAt.IsZero() || cursor.ID.IsZero() {
 		return nil, errors.New("cursor is missing required fields")
 	}
+
 	return &cursor, nil
 }
 
@@ -122,12 +124,13 @@ func encodeEventListCursor(cursor eventListCursor) (string, error) {
 	if err != nil {
 		return "", err
 	}
+
 	return base64.RawURLEncoding.EncodeToString(data), nil
 }
 
 // list godoc
 // @Summary      List events
-// @Description  Returns a paginated list of events, newest first.
+// @Description  Returns a paginated list of events, newest first, scoped to the authenticated tenant.
 // @Tags         events
 // @Produce      json
 // @Security     ApiKeyAuth
@@ -142,6 +145,17 @@ func encodeEventListCursor(cursor eventListCursor) (string, error) {
 // @Router       /v1/events [get]
 func (h *EventsListHandler) list(w http.ResponseWriter, r *http.Request) {
 	if !h.authorized(w, r) {
+		return
+	}
+
+	// Tenant identity must come from trusted authentication middleware.
+	// Never accept tenant identity from request headers, query parameters,
+	// or request bodies.
+	tenantID, ok := tenant.FromContext(r.Context())
+	if !ok {
+		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": "unauthorized",
+		})
 		return
 	}
 
@@ -182,10 +196,15 @@ func (h *EventsListHandler) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filter := bson.M{}
+	// Every event-list query is scoped to the authenticated tenant.
+	filter := bson.M{
+		"tenant_id": string(tenantID),
+	}
+
 	if status != "" {
 		filter["delivery_status"] = status
 	}
+
 	if cursor != nil {
 		filter["$or"] = bson.A{
 			bson.M{"received_at": bson.M{"$lt": cursor.ReceivedAt}},
@@ -214,6 +233,7 @@ func (h *EventsListHandler) list(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
 	defer func() {
 		if err := rows.Close(ctx); err != nil {
 			log.Printf("close event listing cursor: %v", err)
@@ -221,6 +241,7 @@ func (h *EventsListHandler) list(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	records := make([]eventInspectionRecord, 0, limit+1)
+
 	for rows.Next(ctx) {
 		var event eventInspectionRecord
 		if err := rows.Decode(&event); err != nil {
@@ -230,8 +251,10 @@ func (h *EventsListHandler) list(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+
 		records = append(records, event)
 	}
+
 	if err := rows.Err(); err != nil {
 		log.Printf("iterate event listing results failed: %v", err)
 		writeEventJSON(w, http.StatusServiceUnavailable, map[string]any{
@@ -271,6 +294,7 @@ func (h *EventsListHandler) list(w http.ResponseWriter, r *http.Request) {
 
 	if hasMore && len(records) > 0 {
 		last := records[len(records)-1]
+
 		response.NextCursor, err = encodeEventListCursor(eventListCursor{
 			ReceivedAt: last.ReceivedAt,
 			ID:         last.ID,

@@ -223,6 +223,9 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 	leaseToken := bson.NewObjectID().Hex()
 
 	filter := bson.M{
+		// The worker is a global dispatcher, but it must never claim legacy
+		// or malformed records that cannot be assigned to a tenant.
+		"tenant_id": bson.M{"$type": "string", "$regex": "\\S"},
 		"$or": []bson.M{
 			{
 				"status": StatusPending,
@@ -264,8 +267,8 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 	}
 
 	var event eventRecord
-	if delivery.TenantID == "" {
-		return claimResult{}, errors.New("worker: claimed delivery has no tenant ID")
+	if err := delivery.ValidateTenant(); err != nil {
+		return claimResult{}, fmt.Errorf("worker: refusing claimed delivery: %w", err)
 	}
 
 	err = w.events.FindOne(
@@ -293,15 +296,15 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 		}
 		return claimResult{}, mongo.ErrNoDocuments
 	}
+	if err != nil {
+		return claimResult{}, fmt.Errorf("load endpoint: %w", err)
+	}
 
 	if event.TenantID != delivery.TenantID {
 		return claimResult{}, errors.New("worker: event tenant mismatch")
 	}
 	if ep.TenantID != delivery.TenantID {
 		return claimResult{}, errors.New("worker: endpoint tenant mismatch")
-	}
-	if err != nil {
-		return claimResult{}, fmt.Errorf("load endpoint: %w", err)
 	}
 
 	if !ep.Enabled {
@@ -320,6 +323,7 @@ func (w *Worker) failExhaustedLeases(ctx context.Context) error {
 	cursor, err := w.deliveries.Find(
 		ctx,
 		bson.M{
+			"tenant_id":   bson.M{"$type": "string", "$regex": "\\S"},
 			"status":      StatusProcessing,
 			"lease_until": bson.M{"$lte": now},
 			"$expr":       bson.M{"$gte": bson.A{"$attempts", "$max_attempts"}},
@@ -363,6 +367,7 @@ func (w *Worker) failExhaustedLeases(ctx context.Context) error {
 	result, err := w.deliveries.UpdateMany(
 		ctx,
 		bson.M{
+			"tenant_id":   bson.M{"$type": "string", "$regex": "\\S"},
 			"status":      StatusProcessing,
 			"lease_until": bson.M{"$lte": now},
 			"$expr":       bson.M{"$gte": bson.A{"$attempts", "$max_attempts"}},
@@ -447,9 +452,9 @@ func (w *Worker) processOne(ctx context.Context) error {
 		}
 
 		var saveErr error
-		if attempt.TenantID == "" {
-			saveErr = errors.New("worker: delivery has no tenant")
-			w.logger.Error("refusing to write attempt without tenant",
+		if err := delivery.ValidateTenant(); err != nil {
+			saveErr = fmt.Errorf("worker: refusing to write attempt: %w", err)
+			w.logger.Error("refusing to write attempt without valid tenant",
 				"delivery_id", delivery.ID.Hex())
 		} else {
 			saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

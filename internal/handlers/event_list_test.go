@@ -5,12 +5,32 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/rajputomsingh/relay/internal/tenant"
 )
+
+const eventListTestTenantID = "event-list-test-tenant"
 
 func newEventListTestServer() http.Handler {
 	mux := http.NewServeMux()
 	NewEventsListHandler(nil, testAPIKey).Register(mux)
 	return mux
+}
+
+func newEventListTestRequest(path, apiKey string) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+
+		// Simulate trusted tenant context injected by authentication middleware.
+		req = req.WithContext(tenant.WithTenant(
+			req.Context(),
+			tenant.TenantID(eventListTestTenantID),
+		))
+	}
+
+	return req
 }
 
 func TestEventListRejectsInvalidRequests(t *testing.T) {
@@ -73,10 +93,7 @@ func TestEventListRejectsInvalidRequests(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
-			if tt.apiKey != "" {
-				req.Header.Set("Authorization", "Bearer "+tt.apiKey)
-			}
+			req := newEventListTestRequest(tt.path, tt.apiKey)
 
 			recorder := httptest.NewRecorder()
 			handler.ServeHTTP(recorder, req)
@@ -91,21 +108,54 @@ func TestEventListRejectsInvalidRequests(t *testing.T) {
 			}
 
 			if !strings.Contains(recorder.Header().Get("Content-Type"), "application/json") {
-				t.Errorf("expected JSON content type, got %q",
-					recorder.Header().Get("Content-Type"))
+				t.Errorf(
+					"expected JSON content type, got %q",
+					recorder.Header().Get("Content-Type"),
+				)
 			}
 		})
 	}
 }
 
+func TestEventListRejectsMissingTenant(t *testing.T) {
+	handler := newEventListTestServer()
+
+	// Valid API key, but deliberately no trusted tenant context.
+	req := httptest.NewRequest(http.MethodGet, "/v1/events", nil)
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf(
+			"expected 401 for missing tenant context, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
+	}
+
+	if !strings.Contains(recorder.Header().Get("Content-Type"), "application/json") {
+		t.Errorf(
+			"expected JSON content type, got %q",
+			recorder.Header().Get("Content-Type"),
+		)
+	}
+}
+
 func TestEventListRejectsUnsupportedMethod(t *testing.T) {
 	handler := newEventListTestServer()
+
 	req := httptest.NewRequest(http.MethodPost, "/v1/events", nil)
 	recorder := httptest.NewRecorder()
 
 	handler.ServeHTTP(recorder, req)
 
 	if recorder.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("expected 405, got %d: %s", recorder.Code, recorder.Body.String())
+		t.Fatalf(
+			"expected 405, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
 	}
 }
