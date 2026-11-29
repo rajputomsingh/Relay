@@ -14,6 +14,7 @@ import (
 	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 const apiKeyPrefix = "relay_live_"
@@ -38,6 +39,17 @@ type IssuedAPIKey struct {
 	Name      string
 	CreatedAt time.Time
 	ExpiresAt *time.Time
+}
+
+// APIKeyMetadata is the safe, non-secret view returned by APIKeyStore.List.
+// It intentionally excludes both the raw credential and its stored hash.
+type APIKeyMetadata struct {
+	ID        string
+	TenantID  tenant.TenantID
+	Name      string
+	CreatedAt time.Time
+	ExpiresAt *time.Time
+	RevokedAt *time.Time
 }
 
 type apiKeyDocument struct {
@@ -128,6 +140,54 @@ func (s *APIKeyStore) Issue(
 		CreatedAt: now,
 		ExpiresAt: expiration,
 	}, nil
+}
+
+// List returns API key metadata without selecting or exposing the stored hash.
+// Results are ordered newest-first, with the document ID as a stable tiebreaker.
+func (s *APIKeyStore) List(ctx context.Context) ([]APIKeyMetadata, error) {
+	if s == nil || s.collection == nil {
+		return nil, ErrAPIKeyStoreUnavailable
+	}
+
+	cursor, err := s.collection.Find(
+		ctx,
+		bson.D{},
+		options.Find().
+			SetProjection(bson.D{
+				{Key: "_id", Value: 1},
+				{Key: "tenant_id", Value: 1},
+				{Key: "name", Value: 1},
+				{Key: "created_at", Value: 1},
+				{Key: "expires_at", Value: 1},
+				{Key: "revoked_at", Value: 1},
+			}).
+			SetSort(bson.D{
+				{Key: "created_at", Value: -1},
+				{Key: "_id", Value: -1},
+			}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query API key metadata: %w", err)
+	}
+	defer func() { _ = cursor.Close(ctx) }()
+
+	var documents []apiKeyDocument
+	if err := cursor.All(ctx, &documents); err != nil {
+		return nil, fmt.Errorf("decode API key metadata: %w", err)
+	}
+
+	keys := make([]APIKeyMetadata, 0, len(documents))
+	for _, doc := range documents {
+		keys = append(keys, APIKeyMetadata{
+			ID:        doc.ID.Hex(),
+			TenantID:  tenant.TenantID(doc.TenantID),
+			Name:      doc.Name,
+			CreatedAt: doc.CreatedAt,
+			ExpiresAt: doc.ExpiresAt,
+			RevokedAt: doc.RevokedAt,
+		})
+	}
+	return keys, nil
 }
 
 // Revoke revokes a key by its MongoDB document ID.
