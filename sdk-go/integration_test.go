@@ -66,7 +66,9 @@ func TestSDKAgainstRealHandlers(t *testing.T) {
 	)
 	endpointsHandler := handlers.NewEndpointsHandler(
 		endpoints.NewStore(endpointsCol),
+		apiKey,
 	)
+
 	eventsListHandler := handlers.NewEventsListHandler(events, apiKey)
 
 	mux := http.NewServeMux()

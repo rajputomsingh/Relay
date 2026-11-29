@@ -37,6 +37,11 @@ func (s *Store) Create(ctx context.Context, ep Endpoint) (Endpoint, error) {
 	ep.CreatedAt = now
 	ep.UpdatedAt = now
 
+	// Enabled defaults to true when not set. Handler callers have
+	// already resolved the enabled state via Endpoint.ApplyEnabledState,
+	// so this block is a no-op for them. It exists for callers that
+	// construct Endpoint literals directly (tests, fixtures) and omit
+	// Enabled, which would otherwise create a silently-disabled endpoint.
 	if !ep.Enabled && ep.DisabledAt == nil {
 		ep.Enabled = true
 	}

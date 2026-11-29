@@ -28,12 +28,21 @@ type fakeEndpointsStore struct {
 	updated   endpoints.Endpoint
 	disabled  endpoints.Endpoint
 
+	// lastUpdate captures the most recent Update payload so tests can
+	// assert on pointer fields (e.g. that Enabled arrived non-nil).
+	lastUpdate endpoints.Update
+
 	err error
 }
 
 func (f *fakeEndpointsStore) Create(_ context.Context, ep endpoints.Endpoint) (endpoints.Endpoint, error) {
 	if f.err != nil {
 		return endpoints.Endpoint{}, f.err
+	}
+	// Mirror the real store: reject invalid endpoints so handler behavior
+	// does not depend on which store implementation is wired in.
+	if err := ep.Validate(); err != nil {
+		return endpoints.Endpoint{}, err
 	}
 	ep.ID = bson.NewObjectID()
 	f.created = ep
@@ -58,6 +67,7 @@ func (f *fakeEndpointsStore) Get(_ context.Context, tenantID string, id bson.Obj
 }
 
 func (f *fakeEndpointsStore) Update(_ context.Context, tenantID string, id bson.ObjectID, u endpoints.Update) (endpoints.Endpoint, error) {
+	f.lastUpdate = u
 	if f.err != nil {
 		return endpoints.Endpoint{}, f.err
 	}
@@ -81,7 +91,7 @@ func (f *fakeEndpointsStore) Disable(_ context.Context, tenantID string, id bson
 
 func newEndpointsTestMux(store endpointsStore) http.Handler {
 	mux := http.NewServeMux()
-	NewEndpointsHandler(store).Register(mux)
+	NewEndpointsHandler(store, testAPIKey).Register(mux)
 	return auth.Middleware(
 		auth.LegacyResolver{Key: testAPIKey, Tenant: tenant.TenantID(testTenantID)},
 		nil,
@@ -270,6 +280,65 @@ func TestEndpointsUpdate(t *testing.T) {
 	)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestEndpointsUpdateEnabled(t *testing.T) {
+	id := bson.NewObjectID()
+
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantPtr bool // whether req.Enabled should be non-nil
+		want    bool // value when wantPtr
+	}{
+		{
+			name:    "enabled false disables",
+			body:    `{"enabled":false}`,
+			wantPtr: true,
+			want:    false,
+		},
+		{
+			name:    "enabled true re-enables",
+			body:    `{"enabled":true}`,
+			wantPtr: true,
+			want:    true,
+		},
+		{
+			name:    "enabled omitted leaves unchanged",
+			body:    `{"name":"renamed"}`,
+			wantPtr: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeEndpointsStore{
+				updated: endpoints.Endpoint{
+					ID:          id,
+					Name:        "billing",
+					URL:         "https://example.com/hook",
+					Enabled:     true,
+					MaxAttempts: 5,
+				},
+			}
+			mux := newEndpointsTestMux(store)
+
+			rec := performEndpointRequest(
+				mux, http.MethodPatch, "/v1/endpoints/"+id.Hex(), tc.body, testAPIKey,
+			)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+			if tc.wantPtr {
+				if store.lastUpdate.Enabled == nil {
+					t.Fatal("req.Enabled = nil; want non-nil")
+				}
+				if *store.lastUpdate.Enabled != tc.want {
+					t.Fatalf("*req.Enabled = %v; want %v", *store.lastUpdate.Enabled, tc.want)
+				}
+			} else if store.lastUpdate.Enabled != nil {
+				t.Fatalf("req.Enabled = %v; want nil", *store.lastUpdate.Enabled)
+			}
+		})
 	}
 }
 

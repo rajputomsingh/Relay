@@ -182,7 +182,7 @@ func main() {
 	metricsHandler.Register(mux)
 	inspectionHandler.Register(mux)
 
-	endpointsHandler := handlers.NewEndpointsHandler(endpointStore)
+	endpointsHandler := handlers.NewEndpointsHandler(endpointStore, cfg.RelayAPIKey)
 	endpointsHandler.Register(mux)
 
 	endpointHealthHandler := handlers.NewEndpointHealthHandler(

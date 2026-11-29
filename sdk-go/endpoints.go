@@ -33,26 +33,29 @@ type Endpoint struct {
 	DisabledAt       string      `json:"disabled_at,omitempty"`
 }
 
+// ListEndpointsResponse is the response returned by GET /v1/endpoints.
+type ListEndpointsResponse struct {
+	Count     int        `json:"count"`
+	Endpoints []Endpoint `json:"endpoints"`
+}
+
 // CreateEndpointParams is the input for CreateEndpoint.
 type CreateEndpointParams struct {
 	// Name is required and must be unique among endpoints.
 	Name string
 	// URL must be an absolute HTTP(S) URL. Private/loopback/link-local
 	// literal IPs are rejected by the server.
-	URL string
-	// SigningSecret, if set, must be >= 32 characters. Cannot be read
-	// back from the API after creation.
+	URL           string
 	SigningSecret string
-	// EventFilter restricts which events this endpoint receives.
-	EventFilter EventFilter
-	// MaxAttempts must be 1-20.
+	EventFilter   EventFilter
+	// MaxAttempts is 1-10.
 	MaxAttempts int
 	// RateLimitRPS is 0 (unlimited) or 1-1000.
 	RateLimitRPS int
-	// Enabled defaults to true if not set explicitly on the server side.
-	// To create a disabled endpoint, set Enabled=true here and disable
-	// it after creation, or use the pointer form in future API versions.
-	Enabled bool
+	// Enabled controls the initial enabled state. When nil, the server
+	// defaults the endpoint to enabled. Set explicitly to false to create
+	// a disabled endpoint.
+	Enabled *bool
 }
 
 type createEndpointBody struct {
@@ -62,7 +65,7 @@ type createEndpointBody struct {
 	EventFilter   EventFilter `json:"event_filter"`
 	MaxAttempts   int         `json:"max_attempts"`
 	RateLimitRPS  int         `json:"rate_limit_rps"`
-	Enabled       bool        `json:"enabled"`
+	Enabled       *bool       `json:"enabled,omitempty"`
 }
 
 // CreateEndpoint registers a new webhook destination.
@@ -70,7 +73,21 @@ func (c *Client) CreateEndpoint(
 	ctx context.Context,
 	params CreateEndpointParams,
 ) (*Endpoint, error) {
-	body := createEndpointBody(params)
+	// The field-by-field literal is intentional: createEndpointBody carries
+	// the JSON wire format, CreateEndpointParams is the public SDK input.
+	// Keeping the mapping explicit means a new field on the public type
+	// doesn't silently appear in the request body, and staticcheck's S1016
+	// conversion suggestion would couple the two types invisibly.
+	//nolint:staticcheck // S1016: intentional explicit mapping
+	body := createEndpointBody{
+		Name:          params.Name,
+		URL:           params.URL,
+		SigningSecret: params.SigningSecret,
+		EventFilter:   params.EventFilter,
+		MaxAttempts:   params.MaxAttempts,
+		RateLimitRPS:  params.RateLimitRPS,
+		Enabled:       params.Enabled, // nil → omitted → server defaults true
+	}
 
 	req, err := c.newRequest(ctx, http.MethodPost, "/v1/endpoints", body)
 	if err != nil {
@@ -84,16 +101,8 @@ func (c *Client) CreateEndpoint(
 	return &resp, nil
 }
 
-// ListEndpointsResponse is the response returned by GET /v1/endpoints.
-type ListEndpointsResponse struct {
-	Endpoints []Endpoint `json:"endpoints"`
-	Count     int        `json:"count"`
-}
-
-// ListEndpoints returns all endpoints (enabled and disabled).
-func (c *Client) ListEndpoints(
-	ctx context.Context,
-) (*ListEndpointsResponse, error) {
+// ListEndpoints returns all endpoints (enabled and disabled) for the tenant.
+func (c *Client) ListEndpoints(ctx context.Context) (*ListEndpointsResponse, error) {
 	req, err := c.newRequest(ctx, http.MethodGet, "/v1/endpoints", nil)
 	if err != nil {
 		return nil, err
