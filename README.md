@@ -157,6 +157,56 @@ curl -X POST http://localhost:8080/v1/events \
 
 The idempotency key identifies the submission and prevents the same event from being ingested repeatedly.
 
+### Python (requests)
+
+You can submit events directly through Relay's HTTP API without installing the Python SDK.
+
+Install the dependency:
+
+```bash
+pip install requests
+```
+
+Submit an event:
+
+```python
+import requests
+
+RELAY_URL = "http://localhost:8080"
+API_KEY = "YOUR_RELAY_API_KEY"
+
+payload = {
+    "source": "my-app",
+    "event_type": "user.created",
+    "data": {"userId": 123},
+}
+
+headers = {
+    "Authorization": f"Bearer {API_KEY}",
+    "Idempotency-Key": "user-created-001",
+}
+
+try:
+    response = requests.post(
+        f"{RELAY_URL}/v1/events",
+        json=payload,
+        headers=headers,
+        timeout=10,
+    )
+    response.raise_for_status()
+    print("Relay response:", response.json())
+except requests.exceptions.HTTPError as exc:
+    print(f"Relay returned HTTP {exc.response.status_code}: {exc.response.text}")
+except requests.exceptions.Timeout:
+    print("The request timed out. Retry using the same Idempotency-Key.")
+except requests.exceptions.ConnectionError:
+    print("Could not connect to Relay. Check that the server is running.")
+except requests.exceptions.RequestException as exc:
+    print(f"Request failed: {exc}")
+```
+
+A newly accepted event returns **HTTP 202** with a JSON body containing `status: "accepted"`, `event_id`, and `idempotency_key`. Repeating a submission with the same idempotency key returns **HTTP 200** with `status: "already_accepted"`, preventing duplicate ingestion. Client errors (4xx) generally indicate a request or authentication problem; server errors (5xx) indicate that Relay could not complete processing. If a request times out or the connection drops, retry with the **same** idempotency key so the event is not ingested twice.
+
 ## SDKs
 
 Relay has official SDKs for Go, Node.js/TypeScript, and Python. Each client provides an interface for submitting events without having to construct HTTP requests manually.
