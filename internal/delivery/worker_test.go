@@ -8,6 +8,55 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, time.December, 4, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name   string
+		value  string
+		want   time.Duration
+		wantOK bool
+	}{
+		{name: "seconds", value: "30", want: 30 * time.Second, wantOK: true},
+		{name: "trimmed seconds", value: " 30 ", want: 30 * time.Second, wantOK: true},
+		{name: "zero seconds", value: "0", wantOK: true},
+		{name: "seconds at maximum", value: "300", want: 5 * time.Minute, wantOK: true},
+		{name: "seconds above maximum", value: "301", want: 5 * time.Minute, wantOK: true},
+		{
+			name:   "overflowing seconds are capped",
+			value:  "999999999999999999999999999999999999",
+			want:   5 * time.Minute,
+			wantOK: true,
+		},
+		{name: "http date", value: now.Add(2 * time.Minute).Format(http.TimeFormat), want: 2 * time.Minute, wantOK: true},
+		{name: "http date at maximum", value: now.Add(5 * time.Minute).Format(http.TimeFormat), want: 5 * time.Minute, wantOK: true},
+		{name: "http date above maximum", value: now.Add(8 * time.Minute).Format(http.TimeFormat), want: 5 * time.Minute, wantOK: true},
+		{name: "expired http date", value: now.Add(-time.Second).Format(http.TimeFormat)},
+		{name: "malformed", value: "tomorrow"},
+		{name: "negative seconds", value: "-1"},
+		{name: "fractional seconds", value: "1.5"},
+		{name: "missing", value: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := parseRetryAfter(tt.value, now)
+			if ok != tt.wantOK {
+				t.Fatalf("parseRetryAfter(%q) ok = %t; want %t", tt.value, ok, tt.wantOK)
+			}
+			if got != tt.want {
+				t.Errorf("parseRetryAfter(%q) = %v; want %v", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseRetryAfterValuesRejectsMultipleHeaders(t *testing.T) {
+	now := time.Date(2026, time.December, 4, 12, 0, 0, 0, time.UTC)
+	if _, ok := parseRetryAfterValues([]string{"0", "300"}, now); ok {
+		t.Fatal("multiple Retry-After values should use the existing backoff")
+	}
+}
+
 func TestRetryDelay(t *testing.T) {
 	worker := NewWorker(nil, nil, nil, nil, nil, Config{
 		PollInterval:   2 * time.Second,

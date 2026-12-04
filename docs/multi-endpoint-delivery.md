@@ -98,7 +98,8 @@ All delivery state changes must be fenced by the active lease token so that a st
 - Updating an endpoint's retry limit does not automatically change existing delivery records.
 - Non-2xx HTTP responses and transport failures are retryable, subject to the configured attempt limit.
 - Missing events, missing endpoints, and disabled endpoints are terminal failures under this design.
-- Retry delays should use exponential backoff with jitter and a configured upper bound.
+- Retry delays fall back to exponential backoff with jitter when no usable `Retry-After` header is present.
+- For a non-2xx response, the worker honors a valid `Retry-After` delta-seconds or HTTP-date value, capped at five minutes. Missing, malformed, and expired values use the existing backoff.
 - Attempt counts and retry scheduling must be consistent across worker restarts and expired leases.
 
 The precise backoff parameters must match the implementation before this document is treated as a verified operational specification.
