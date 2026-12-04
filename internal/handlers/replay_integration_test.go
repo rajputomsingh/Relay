@@ -183,7 +183,7 @@ func newReplayFixture(
 		},
 	)
 
-	handler := NewEventsHandler(events, deliveries, testAPIKey, nil, aggregator)
+	handler := NewEventsHandler(events, deliveries, nil, aggregator)
 
 	return &replayFixture{
 		db:         db,

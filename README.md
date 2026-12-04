@@ -84,8 +84,18 @@ APP_ENV=development
 PORT=8080
 MONGODB_URI=mongodb://localhost:27017
 MONGODB_DATABASE=relay
-RELAY_API_KEY=your-secure-api-key
+
+# Tenant API authentication
+RELAY_API_KEY=your-tenant-api-key
+RELAY_LEGACY_TENANT_ID=your-legacy-tenant-id
+
+# Operator-only authentication for GET /metrics
+RELAY_METRICS_API_KEY=your-separate-operator-metrics-key
 ```
+
+Relay separates tenant API authentication from operator-only metrics authentication. Requests to tenant API routes use `RELAY_API_KEY`, which is associated with `RELAY_LEGACY_TENANT_ID`. The `/metrics` endpoint uses the separate `RELAY_METRICS_API_KEY` credential.
+
+Both API keys must contain at least 32 characters. Do not reuse the tenant API key for Prometheus or expose the operator metrics key to application clients. See the [deployment guide](docs/deployment.md) for production configuration and secret rotation.
 
 Start Relay using Docker Compose:
 

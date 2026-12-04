@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"github.com/rajputomsingh/relay/internal/auth"
+	"github.com/rajputomsingh/relay/internal/tenant"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -204,11 +206,16 @@ func TestHandlerRecoversFromMongoOutage(t *testing.T) {
 	})
 
 	// Handlers under test.
-	listHandler := NewEventsListHandler(
-		collection, "outage-integration-test-key",
-	)
+	listHandler := NewEventsListHandler(collection)
 	mux := http.NewServeMux()
 	listHandler.Register(mux)
+	protected := auth.Middleware(
+		auth.LegacyResolver{
+			Key:    "outage-integration-test-key",
+			Tenant: tenant.TenantID(testTenantID),
+		},
+		nil,
+	)(mux)
 
 	serve := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(
@@ -219,7 +226,7 @@ func TestHandlerRecoversFromMongoOutage(t *testing.T) {
 			"Bearer outage-integration-test-key",
 		)
 		recorder := httptest.NewRecorder()
-		mux.ServeHTTP(recorder, req)
+		protected.ServeHTTP(recorder, req)
 		return recorder
 	}
 

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rajputomsingh/relay/internal/auth"
 	"github.com/rajputomsingh/relay/internal/tenant"
 )
 
@@ -13,8 +14,15 @@ const eventListTestTenantID = "event-list-test-tenant"
 
 func newEventListTestServer() http.Handler {
 	mux := http.NewServeMux()
-	NewEventsListHandler(nil, testAPIKey).Register(mux)
-	return mux
+	NewEventsListHandler(nil).Register(mux)
+
+	return auth.Middleware(
+		auth.LegacyResolver{
+			Key:    testAPIKey,
+			Tenant: tenant.TenantID(eventListTestTenantID),
+		},
+		nil,
+	)(mux)
 }
 
 func newEventListTestRequest(path, apiKey string) *http.Request {
@@ -22,12 +30,6 @@ func newEventListTestRequest(path, apiKey string) *http.Request {
 
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
-
-		// Simulate trusted tenant context injected by authentication middleware.
-		req = req.WithContext(tenant.WithTenant(
-			req.Context(),
-			tenant.TenantID(eventListTestTenantID),
-		))
 	}
 
 	return req
@@ -117,10 +119,17 @@ func TestEventListRejectsInvalidRequests(t *testing.T) {
 	}
 }
 
-func TestEventListRejectsMissingTenant(t *testing.T) {
-	handler := newEventListTestServer()
+func newBareEventListTestServer() http.Handler {
+	mux := http.NewServeMux()
+	NewEventsListHandler(nil).Register(mux)
+	return mux
+}
 
-	// Valid API key, but deliberately no trusted tenant context.
+func TestEventListRejectsMissingTenant(t *testing.T) {
+	handler := newBareEventListTestServer()
+
+	// A valid credential is present, but no trusted tenant context is supplied.
+	// This test deliberately bypasses middleware to exercise the handler guard.
 	req := httptest.NewRequest(http.MethodGet, "/v1/events", nil)
 	req.Header.Set("Authorization", "Bearer "+testAPIKey)
 
@@ -147,8 +156,9 @@ func TestEventListRejectsUnsupportedMethod(t *testing.T) {
 	handler := newEventListTestServer()
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/events", nil)
-	recorder := httptest.NewRecorder()
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
 
+	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, req)
 
 	if recorder.Code != http.StatusMethodNotAllowed {

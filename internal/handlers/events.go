@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -29,14 +28,11 @@ type FanoutService interface {
 	) error
 }
 
-// TODO(#173): remove the apiKey field once ChainResolver is wired.
-// Keeps legacy RELAY_API_KEY as the single source of truth until
-// Mongo auth lands. Removing this before #173 wires ChainResolver
-// would break dual-auth consistency.
+// EventsHandler handles event ingestion and replay operations.
+// Authentication and tenant resolution are handled by auth.Middleware.
 type EventsHandler struct {
 	collection *mongo.Collection
 	deliveries *mongo.Collection
-	apiKey     string
 	fanout     FanoutService
 	aggregator *lifecycle.Aggregator
 }
@@ -50,14 +46,12 @@ type createEventRequest struct {
 func NewEventsHandler(
 	collection *mongo.Collection,
 	deliveries *mongo.Collection,
-	apiKey string,
 	fanout FanoutService,
 	aggregator *lifecycle.Aggregator,
 ) *EventsHandler {
 	return &EventsHandler{
 		collection: collection,
 		deliveries: deliveries,
-		apiKey:     apiKey,
 		fanout:     fanout,
 		aggregator: aggregator,
 	}
@@ -87,24 +81,6 @@ func (h *EventsHandler) create(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeEventJSON(w, http.StatusMethodNotAllowed, map[string]any{
 			"error": "method not allowed",
-		})
-		return
-	}
-
-	auth := r.Header.Get("Authorization")
-	providedKey := ""
-
-	if strings.HasPrefix(auth, "Bearer ") {
-		providedKey = strings.TrimPrefix(auth, "Bearer ")
-	}
-
-	if providedKey == "" ||
-		subtle.ConstantTimeCompare(
-			[]byte(providedKey),
-			[]byte(h.apiKey),
-		) != 1 {
-		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
-			"error": "invalid or missing API key",
 		})
 		return
 	}

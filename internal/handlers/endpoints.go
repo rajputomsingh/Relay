@@ -3,13 +3,11 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/endpoints"
@@ -27,20 +25,15 @@ type endpointsStore interface {
 	Disable(context.Context, string, bson.ObjectID) (endpoints.Endpoint, error)
 }
 
-// EndpointsHandler exposes endpoint CRUD over HTTP.
-//
-// TODO(#173): remove the apiKey field and the authorized helper once
-// ChainResolver is wired. Handler-level auth is retained per the #176
-// ordering constraint: middleware and handler checks must not diverge
-// until Mongo-backed API keys are live.
+// EndpointsHandler exposes tenant-scoped endpoint CRUD over HTTP.
+// Authentication and tenant resolution are handled by auth.Middleware.
 type EndpointsHandler struct {
-	store  endpointsStore
-	apiKey string
+	store endpointsStore
 }
 
 // NewEndpointsHandler creates an EndpointsHandler.
-func NewEndpointsHandler(store endpointsStore, apiKey string) *EndpointsHandler {
-	return &EndpointsHandler{store: store, apiKey: apiKey}
+func NewEndpointsHandler(store endpointsStore) *EndpointsHandler {
+	return &EndpointsHandler{store: store}
 }
 
 // Register wires the handler into the mux.
@@ -96,9 +89,6 @@ type updateEndpointRequest struct {
 }
 
 func (h *EndpointsHandler) create(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(w, r) {
-		return
-	}
 	tid := tenant.MustFromContext(r.Context())
 
 	var req createEndpointRequest
@@ -148,9 +138,6 @@ func (h *EndpointsHandler) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *EndpointsHandler) list(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(w, r) {
-		return
-	}
 	tid := tenant.MustFromContext(r.Context())
 
 	ctx, cancel := context.WithTimeout(r.Context(), endpointsTimeout)
@@ -174,9 +161,6 @@ func (h *EndpointsHandler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *EndpointsHandler) get(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(w, r) {
-		return
-	}
 	tid := tenant.MustFromContext(r.Context())
 
 	id, ok := parseEndpointID(w, r)
@@ -197,9 +181,6 @@ func (h *EndpointsHandler) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *EndpointsHandler) update(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(w, r) {
-		return
-	}
 	tid := tenant.MustFromContext(r.Context())
 
 	id, ok := parseEndpointID(w, r)
@@ -232,9 +213,6 @@ func (h *EndpointsHandler) update(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *EndpointsHandler) delete(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(w, r) {
-		return
-	}
 	tid := tenant.MustFromContext(r.Context())
 
 	id, ok := parseEndpointID(w, r)
@@ -253,31 +231,6 @@ func (h *EndpointsHandler) delete(w http.ResponseWriter, r *http.Request) {
 	writeEventJSON(w, http.StatusOK, map[string]any{
 		"status": "disabled",
 	})
-}
-
-// authorized enforces the legacy API key at the handler boundary.
-// Retained until #173 wires ChainResolver per the #176 ordering constraint.
-func (h *EndpointsHandler) authorized(w http.ResponseWriter, r *http.Request) bool {
-	return authorizeRequest(w, r, h.apiKey)
-}
-
-func authorizeRequest(w http.ResponseWriter, r *http.Request, apiKey string) bool {
-	const prefix = "Bearer "
-	header := r.Header.Get("Authorization")
-
-	if !strings.HasPrefix(header, prefix) ||
-		apiKey == "" ||
-		subtle.ConstantTimeCompare(
-			[]byte(strings.TrimPrefix(header, prefix)),
-			[]byte(apiKey),
-		) != 1 {
-		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
-			"error": "unauthorized",
-		})
-		return false
-	}
-
-	return true
 }
 
 func parseEndpointID(w http.ResponseWriter, r *http.Request) (bson.ObjectID, bool) {

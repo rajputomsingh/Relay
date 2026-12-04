@@ -15,6 +15,8 @@ var configEnvKeys = []string{
 	"MONGODB_URI",
 	"MONGODB_DATABASE",
 	"RELAY_API_KEY",
+	"RELAY_METRICS_API_KEY",
+	"RELAY_LEGACY_TENANT_ID",
 	"RELAY_WEBHOOK_URL",
 	"RELAY_WEBHOOK_URL_ALLOW_PRIVATE",
 	"RELAY_WORKER_POLL_SECONDS",
@@ -74,18 +76,27 @@ func chdirWithEnvFile(t *testing.T, contents string) {
 func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	isolateEnv(t)
 	clearConfigEnv(t)
+
 	chdirWithEnvFile(t, strings.Join([]string{
 		"APP_ENV=development",
 		"PORT=8080",
 		"MONGODB_URI=mongodb://localhost:27017",
 		"MONGODB_DATABASE=relay",
 		"RELAY_API_KEY=0123456789abcdef0123456789abcdef",
-		"",
+		"RELAY_LEGACY_TENANT_ID=test-tenant",
+		"RELAY_METRICS_API_KEY=metrics-operator-test-key-0123456789abcdef",
 	}, "\n"))
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load() returned unexpected error: %v", err)
+	}
+
+	if cfg.RelayMetricsAPIKey != "metrics-operator-test-key-0123456789abcdef" {
+		t.Fatalf(
+			"RelayMetricsAPIKey = %q, want configured metrics key",
+			cfg.RelayMetricsAPIKey,
+		)
 	}
 
 	if cfg.MongoURI != "mongodb://localhost:27017" {
@@ -100,23 +111,32 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	if cfg.Port != "8080" {
 		t.Errorf("Port = %q, want 8080", cfg.Port)
 	}
+	if cfg.LegacyTenantIDValue != "test-tenant" {
+		t.Errorf("LegacyTenantIDValue = %q, want test-tenant", cfg.LegacyTenantIDValue)
+	}
 }
 
 func TestLoadProcessEnvironmentWinsOverEnvFile(t *testing.T) {
 	isolateEnv(t)
 	clearConfigEnv(t)
+
 	chdirWithEnvFile(t, strings.Join([]string{
 		"APP_ENV=development",
 		"PORT=9999",
 		"MONGODB_URI=mongodb://from-file:27017",
 		"MONGODB_DATABASE=from-file",
 		"RELAY_API_KEY=0123456789abcdef0123456789abcdef",
+		"RELAY_LEGACY_TENANT_ID=file-tenant",
+		"RELAY_METRICS_API_KEY=file-metrics-key-0123456789abcdef",
 		"",
 	}, "\n"))
 
 	// Explicit process environment must take precedence over .env.
+	const processMetricsKey = "process-metrics-key-0123456789abcdef"
+
 	t.Setenv("MONGODB_URI", "mongodb://from-process:27017")
 	t.Setenv("PORT", "8080")
+	t.Setenv("RELAY_METRICS_API_KEY", processMetricsKey)
 
 	cfg, err := Load()
 	if err != nil {
@@ -135,9 +155,19 @@ func TestLoadProcessEnvironmentWinsOverEnvFile(t *testing.T) {
 			cfg.Port,
 		)
 	}
+	if cfg.RelayMetricsAPIKey != processMetricsKey {
+		t.Errorf(
+			"RelayMetricsAPIKey = %q, want process environment value",
+			cfg.RelayMetricsAPIKey,
+		)
+	}
+
 	// Variables not set in the process still come from the file.
 	if cfg.MongoDatabase != "from-file" {
 		t.Errorf("MongoDatabase = %q, want value from .env", cfg.MongoDatabase)
+	}
+	if cfg.LegacyTenantIDValue != "file-tenant" {
+		t.Errorf("LegacyTenantIDValue = %q, want value from .env", cfg.LegacyTenantIDValue)
 	}
 }
 
@@ -199,6 +229,7 @@ func TestEnvExampleListsEveryConfigVariable(t *testing.T) {
 func TestLoadSucceedsWithoutEnvFile(t *testing.T) {
 	isolateEnv(t)
 	clearConfigEnv(t)
+
 	// Empty working directory: no .env file at all.
 	t.Chdir(t.TempDir())
 
@@ -207,6 +238,11 @@ func TestLoadSucceedsWithoutEnvFile(t *testing.T) {
 	t.Setenv("MONGODB_URI", "mongodb://localhost:27017")
 	t.Setenv("MONGODB_DATABASE", "relay")
 	t.Setenv("RELAY_API_KEY", "0123456789abcdef0123456789abcdef")
+	t.Setenv("RELAY_LEGACY_TENANT_ID", "test-tenant")
+	t.Setenv(
+		"RELAY_METRICS_API_KEY",
+		"metrics-operator-test-key-0123456789abcdef",
+	)
 
 	cfg, err := Load()
 	if err != nil {
@@ -214,7 +250,11 @@ func TestLoadSucceedsWithoutEnvFile(t *testing.T) {
 			"Load() should succeed when no .env file exists, got: %v", err,
 		)
 	}
+
 	if cfg.MongoURI != "mongodb://localhost:27017" {
 		t.Errorf("MongoURI = %q, want process environment value", cfg.MongoURI)
+	}
+	if cfg.RelayMetricsAPIKey != "metrics-operator-test-key-0123456789abcdef" {
+		t.Errorf("RelayMetricsAPIKey = %q, want process environment value", cfg.RelayMetricsAPIKey)
 	}
 }

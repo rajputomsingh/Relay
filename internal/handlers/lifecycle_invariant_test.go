@@ -155,7 +155,7 @@ func TestLifecycleInvariantEndToEnd(t *testing.T) {
 	}
 
 	// Replay: requeue the failed child.
-	eventsHandler := NewEventsHandler(events, deliveries, testAPIKey, nil, aggregator)
+	eventsHandler := NewEventsHandler(events, deliveries, nil, aggregator)
 	mux := http.NewServeMux()
 	eventsHandler.Register(mux)
 

@@ -10,27 +10,27 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rajputomsingh/relay/internal/lifecycle"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
-
 	"github.com/rajputomsingh/relay/internal/auth"
 	"github.com/rajputomsingh/relay/internal/config"
 	"github.com/rajputomsingh/relay/internal/database"
 	"github.com/rajputomsingh/relay/internal/delivery"
 	"github.com/rajputomsingh/relay/internal/endpoints"
 	"github.com/rajputomsingh/relay/internal/handlers"
+	"github.com/rajputomsingh/relay/internal/lifecycle"
 	"github.com/rajputomsingh/relay/internal/reconciler"
 	"github.com/rajputomsingh/relay/internal/tenant"
 
 	_ "github.com/rajputomsingh/relay/docs"
 	httpSwagger "github.com/swaggo/http-swagger"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
-// version is the build version reported by GET /v1/health. Release builds
-// set it with -ldflags "-X main.version=<version>".
+// version is the build version reported by GET /v1/health.
+// Release builds set it with -ldflags "-X main.version=<version>".
 var version = "dev"
 
 // @title Relay API
@@ -49,6 +49,10 @@ var version = "dev"
 // @securityDefinitions.apikey ApiKeyAuth
 // @in header
 // @name Authorization
+
+// @securityDefinitions.apikey OperatorApiKeyAuth
+// @in header
+// @name Authorization
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
@@ -60,8 +64,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Effective security configuration - logged so operators can verify
-	// what is actually active without inspecting env vars or code.
 	slog.Info("effective security configuration",
 		"environment", cfg.Environment,
 		"signing_enabled", cfg.WebhookSigningSecret != "",
@@ -69,12 +71,16 @@ func main() {
 		"webhook_configured", cfg.WebhookURL != "",
 		"allow_private_webhook_urls", cfg.AllowPrivateWebhookURLs,
 		"legacy_tenant_id_set", cfg.LegacyTenantIDValue != "",
+		"operator_metrics_auth_enabled", cfg.RelayMetricsAPIKey != "",
 	)
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
 	defer cancel()
 
-	// Connect to MongoDB
 	connectCtx, connectCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer connectCancel()
 
@@ -83,6 +89,7 @@ func main() {
 		slog.Error("failed to initialize mongo client", "error", err)
 		os.Exit(1)
 	}
+
 	defer func() {
 		if err := client.Disconnect(context.Background()); err != nil {
 			slog.Warn("failed to disconnect mongo client", "error", err)
@@ -96,14 +103,15 @@ func main() {
 
 	db := client.Database(cfg.MongoDatabase)
 
-	// Ensure required indexes exist. Non-fatal: Relay logs and continues,
-	// but readiness will fail until indexes are created.
+	// Ensure required indexes exist. Non-fatal: readiness will fail
+	// until the required indexes are created.
 	indexCtx, indexCancel := context.WithTimeout(ctx, 30*time.Second)
+
 	if err := database.EnsureMultiEndpointIndexes(indexCtx, db); err != nil {
 		slog.Error("failed to ensure indexes", "error", err)
 	}
 
-	// PR #172: api_keys collection + unique index on key_hash.
+	// Ensure the API-key hash index exists.
 	apiKeysCollection := db.Collection("api_keys")
 	if _, err := apiKeysCollection.Indexes().CreateOne(indexCtx, mongo.IndexModel{
 		Keys:    bson.D{{Key: "key_hash", Value: 1}},
@@ -111,6 +119,7 @@ func main() {
 	}); err != nil {
 		slog.Error("failed to ensure api_keys index", "error", err)
 	}
+
 	indexCancel()
 
 	eventsCollection := db.Collection("events")
@@ -123,26 +132,27 @@ func main() {
 	// Lifecycle aggregator is the sole writer of events.delivery_status.
 	aggregator := lifecycle.NewAggregator(eventsCollection, deliveriesCollection)
 
-	// Construct the delivery worker
+	workerCfg := workerDeliveryConfig(cfg)
+
 	worker := delivery.NewWorker(
 		eventsCollection,
 		endpointsCollection,
 		deliveriesCollection,
 		attemptsCollection,
 		aggregator,
-		workerDeliveryConfig(cfg),
+		workerCfg,
 	)
 
-	// Register HTTP handlers.
-	mux := http.NewServeMux()
+	// Tenant-facing routes.
+	tenantMux := http.NewServeMux()
 
-	mux.HandleFunc("/swagger/", httpSwagger.WrapHandler)
+	tenantMux.HandleFunc("/swagger/", httpSwagger.WrapHandler)
 
 	healthHandler := handlers.NewHealthHandler(client).
 		WithIndexChecker(database.NewIndexChecker(db)).
-		WithWorker(worker, workerDeliveryConfig(cfg).PollInterval).
+		WithWorker(worker, workerCfg.PollInterval).
 		WithVersion(version)
-	healthHandler.Register(mux)
+	healthHandler.Register(tenantMux)
 
 	fanout := delivery.NewFanout(
 		eventsCollection,
@@ -151,50 +161,48 @@ func main() {
 		aggregator,
 		slog.Default(),
 	)
+
 	eventsHandler := handlers.NewEventsHandler(
 		eventsCollection,
 		deliveriesCollection,
-		cfg.RelayAPIKey,
 		fanout,
 		aggregator,
 	)
-	eventsHandler.Register(mux)
+	eventsHandler.Register(tenantMux)
 
-	eventsListHandler := handlers.NewEventsListHandler(
-		eventsCollection,
-		cfg.RelayAPIKey,
-	)
-	eventsListHandler.Register(mux)
+	eventsListHandler := handlers.NewEventsListHandler(eventsCollection)
+	eventsListHandler.Register(tenantMux)
 
 	inspectionHandler := handlers.NewInspectionHandler(
 		eventsCollection,
 		attemptsCollection,
 		deliveriesCollection,
-		cfg.RelayAPIKey,
 	)
+	inspectionHandler.Register(tenantMux)
 
-	metricsHandler := handlers.NewMetricsHandler(
-		eventsCollection,
-		attemptsCollection,
-		deliveriesCollection,
-		cfg.RelayAPIKey,
-	).WithWorkerHealth(worker)
-	metricsHandler.Register(mux)
-	inspectionHandler.Register(mux)
-
-	endpointsHandler := handlers.NewEndpointsHandler(endpointStore, cfg.RelayAPIKey)
-	endpointsHandler.Register(mux)
+	endpointsHandler := handlers.NewEndpointsHandler(endpointStore)
+	endpointsHandler.Register(tenantMux)
 
 	endpointHealthHandler := handlers.NewEndpointHealthHandler(
 		endpointStore,
 		deliveriesCollection,
 		attemptsCollection,
 	)
-	endpointHealthHandler.Register(mux)
+	endpointHealthHandler.Register(tenantMux)
 
-	// PR #172: trusted tenant resolution in front of all protected routes.
-	// Handlers still receive cfg.RelayAPIKey for now (belt-and-suspenders);
-	// a later PR removes the per-handler checks once Mongo keys are live.
+	// Operator-only metrics route.
+	// It is intentionally mounted outside the tenant middleware.
+	metricsMux := http.NewServeMux()
+
+	metricsHandler := handlers.NewMetricsHandler(
+		eventsCollection,
+		attemptsCollection,
+		deliveriesCollection,
+	).WithWorkerHealth(worker)
+	metricsHandler.Register(metricsMux)
+
+	// The legacy tenant key remains active until Mongo-backed key issuance
+	// and the associated migration are ready.
 	legacyResolver := auth.LegacyResolver{
 		Key:    cfg.RelayAPIKey,
 		Tenant: tenant.TenantID(cfg.LegacyTenantIDValue),
@@ -202,49 +210,46 @@ func main() {
 
 	var resolver auth.Resolver = legacyResolver
 
-	// Phase 2 intentionally uses only the legacy resolver.
-	// Mongo-backed key authentication is deferred to #173 because:
-	//   - no key-issuance path exists yet (no way to mint a record)
-	//   - handlers still enforce cfg.RelayAPIKey and would 401 any
-	//     valid Mongo key until they are removed
-	//
-	// #173 must wire this and remove handler checks in the same
-	// commit - dual-auth mismatch otherwise.
-	//   resolver = auth.ChainResolver{
-	//       legacyResolver,
-	//       auth.MongoResolver{Coll: apiKeysCollection},
-	//   }
+	// Do not activate MongoResolver until the API-key issuance path,
+	// tenant route migration, and associated integration tests are ready.
 
-	public := []string{
-		"/healthz",
-		"/readyz",
-		"/v1/health",
-		"/swagger/",
-	}
-	authMiddleware := auth.Middleware(resolver, public)
+	rootHandler := newHTTPHandler(
+		tenantMux,
+		metricsMux,
+		resolver,
+		cfg.RelayMetricsAPIKey,
+	)
 
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           authMiddleware(mux),
+		Handler:           rootHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
-	// Start the delivery worker loop
+	// Start the delivery worker loop.
 	go worker.Run(ctx)
 
-	// Start the reconciler loop
+	// Start the reconciler loop.
 	recStore := reconciler.NewStore(db)
 	recFanout := &reconcilerFanoutAdapter{fanout: fanout}
-	rec := reconciler.New(recStore, recFanout, aggregator, reconciler.DefaultConfig, slog.Default())
+	rec := reconciler.New(
+		recStore,
+		recFanout,
+		aggregator,
+		reconciler.DefaultConfig,
+		slog.Default(),
+	)
 	go rec.Run(ctx)
 
-	// Start the HTTP server
+	// Start the HTTP server.
 	go func() {
 		slog.Info("starting HTTP server", "port", cfg.Port)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+
+		if err := server.ListenAndServe(); err != nil &&
+			!errors.Is(err, http.ErrServerClosed) {
 			slog.Error("http server error", "error", err)
 			cancel()
 		}
@@ -253,7 +258,10 @@ func main() {
 	<-ctx.Done()
 	slog.Info("shutting down gracefully...")
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	shutdownCtx, shutdownCancel := context.WithTimeout(
+		context.Background(),
+		15*time.Second,
+	)
 	defer shutdownCancel()
 
 	if err := server.Shutdown(shutdownCtx); err != nil {
@@ -263,10 +271,8 @@ func main() {
 	slog.Info("shutdown complete")
 }
 
-// workerDeliveryConfig maps the environment-backed configuration onto
-// the delivery worker. PollInterval must be a positive duration and
-// LeaseDuration must exceed RequestTimeout, otherwise the worker's
-// config validation rejects it and no deliveries are ever polled.
+// workerDeliveryConfig maps environment-backed configuration onto
+// the delivery worker.
 func workerDeliveryConfig(cfg config.Config) delivery.Config {
 	return delivery.Config{
 		Logger:         slog.Default(),
@@ -277,13 +283,45 @@ func workerDeliveryConfig(cfg config.Config) delivery.Config {
 	}
 }
 
-// reconcilerFanoutAdapter bridges the Reconciler's interface to the existing Fanout object.
+// reconcilerFanoutAdapter bridges the Reconciler interface to Fanout.
 type reconcilerFanoutAdapter struct {
 	fanout *delivery.Fanout
 }
 
-// FanOutEvent fans out with tenant scoping. The reconciler supplies the
-// tenant from the persisted EventRecord (no request context available).
-func (a *reconcilerFanoutAdapter) FanOutEvent(ctx context.Context, tid tenant.TenantID, eventID bson.ObjectID, source, eventType string) error {
+// FanOutEvent fans out with tenant scoping. The reconciler supplies
+// the tenant from the persisted EventRecord.
+func (a *reconcilerFanoutAdapter) FanOutEvent(
+	ctx context.Context,
+	tid tenant.TenantID,
+	eventID bson.ObjectID,
+	source string,
+	eventType string,
+) error {
 	return a.fanout.CreateDeliveries(ctx, tid, eventID, source, eventType)
+}
+
+// newHTTPHandler composes the production router so tests exercise
+// the real tenant/operator authentication boundary.
+func newHTTPHandler(
+	tenantHandler http.Handler,
+	metricsHandler http.Handler,
+	resolver auth.Resolver,
+	operatorKey string,
+) http.Handler {
+	public := []string{
+		"/healthz",
+		"/readyz",
+		"/v1/health",
+		"/swagger/",
+	}
+
+	tenantAuth := auth.Middleware(resolver, public)
+	operatorAuth := auth.OperatorMiddleware(operatorKey)
+
+	rootMux := http.NewServeMux()
+
+	rootMux.Handle("/metrics", operatorAuth(metricsHandler))
+	rootMux.Handle("/", tenantAuth(tenantHandler))
+
+	return rootMux
 }

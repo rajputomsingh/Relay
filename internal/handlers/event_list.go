@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -43,43 +42,20 @@ type eventListResponse struct {
 	NextCursor string                    `json:"next_cursor,omitempty"`
 }
 
-// TODO(#173): remove the apiKey field once ChainResolver is wired.
-// Keeps legacy RELAY_API_KEY as the single source of truth until
-// Mongo auth lands. Removing this before #173 wires ChainResolver
-// would break dual-auth consistency.
+// EventsListHandler lists events belonging to the authenticated tenant.
+// Authentication and tenant resolution are handled by auth.Middleware.
 type EventsListHandler struct {
 	collection *mongo.Collection
-	apiKey     string
 }
 
-func NewEventsListHandler(collection *mongo.Collection, apiKey string) *EventsListHandler {
+func NewEventsListHandler(collection *mongo.Collection) *EventsListHandler {
 	return &EventsListHandler{
 		collection: collection,
-		apiKey:     apiKey,
 	}
 }
 
 func (h *EventsListHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/events", h.list)
-}
-
-func (h *EventsListHandler) authorized(w http.ResponseWriter, r *http.Request) bool {
-	const prefix = "Bearer "
-	header := r.Header.Get("Authorization")
-
-	if !strings.HasPrefix(header, prefix) ||
-		h.apiKey == "" ||
-		subtle.ConstantTimeCompare(
-			[]byte(strings.TrimPrefix(header, prefix)),
-			[]byte(h.apiKey),
-		) != 1 {
-		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
-			"error": "unauthorized",
-		})
-		return false
-	}
-
-	return true
 }
 
 func parseEventListLimit(r *http.Request) (int, error) {
@@ -144,10 +120,6 @@ func encodeEventListCursor(cursor eventListCursor) (string, error) {
 // @Failure      503  {object}  map[string]string
 // @Router       /v1/events [get]
 func (h *EventsListHandler) list(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(w, r) {
-		return
-	}
-
 	// Tenant identity must come from trusted authentication middleware.
 	// Never accept tenant identity from request headers, query parameters,
 	// or request bodies.

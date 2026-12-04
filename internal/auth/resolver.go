@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -75,9 +76,12 @@ func (m MongoResolver) Resolve(
 		return "", ErrInvalidKey
 	}
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf(
+			"%w: MongoDB API key lookup failed: %w",
+			ErrAPIKeyStoreUnavailable,
+			err,
+		)
 	}
-
 	return tenantFromAPIKeyDocument(doc, time.Now().UTC())
 }
 

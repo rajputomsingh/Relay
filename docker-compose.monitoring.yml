@@ -4,7 +4,7 @@ services:
     container_name: relay-prometheus
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./monitoring/secrets/relay_api_key:/etc/prometheus/secrets/relay_api_key:ro
+      - ./monitoring/secrets/relay_metrics_api_key:/etc/prometheus/secrets/relay_metrics_api_key:ro
       - prometheus_data:/prometheus
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"

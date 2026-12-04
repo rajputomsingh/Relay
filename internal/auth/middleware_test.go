@@ -1,14 +1,28 @@
 package auth_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/rajputomsingh/relay/internal/auth"
 	"github.com/rajputomsingh/relay/internal/tenant"
 )
+
+type resolverFunc func(
+	context.Context,
+	string,
+) (tenant.TenantID, error)
+
+func (f resolverFunc) Resolve(
+	ctx context.Context,
+	key string,
+) (tenant.TenantID, error) {
+	return f(ctx, key)
+}
 
 func TestMiddleware_MissingAuth(t *testing.T) {
 	mw := auth.Middleware(auth.LegacyResolver{Key: "k", Tenant: "t"}, nil)
@@ -115,4 +129,92 @@ func TestMiddleware_ConcurrentNoLeak(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestMiddleware_ResolverUnavailable(t *testing.T) {
+	resolver := resolverFunc(
+		func(
+			_ context.Context,
+			_ string,
+		) (tenant.TenantID, error) {
+			return "", auth.ErrAPIKeyStoreUnavailable
+		},
+	)
+
+	mw := auth.Middleware(resolver, nil)
+
+	h := mw(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
+		t.Fatal("handler must not be reached")
+	}))
+
+	req := httptest.NewRequest("GET", "/v1/events", nil)
+	req.Header.Set("Authorization", "Bearer valid-looking-key")
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf(
+			"want status %d, got %d",
+			http.StatusServiceUnavailable,
+			rec.Code,
+		)
+	}
+}
+
+func TestMiddleware_AuthenticationErrorsAreJSON(t *testing.T) {
+	tests := []struct {
+		name       string
+		header     string
+		wantStatus int
+		wantBody   string
+	}{
+		{
+			name:       "missing credentials",
+			wantStatus: http.StatusUnauthorized,
+			wantBody:   `{"error":"unauthorized"}`,
+		},
+		{
+			name:       "invalid credentials",
+			header:     "Bearer wrong",
+			wantStatus: http.StatusUnauthorized,
+			wantBody:   `{"error":"unauthorized"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mw := auth.Middleware(
+				auth.LegacyResolver{Key: "correct-key", Tenant: "tenant-a"},
+				nil,
+			)
+
+			h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Fatal("handler must not be reached")
+			}))
+
+			req := httptest.NewRequest("GET", "/v1/events", nil)
+			if tt.header != "" {
+				req.Header.Set("Authorization", tt.header)
+			}
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+
+			if got := rec.Header().Get("Content-Type"); got != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", got)
+			}
+
+			if !strings.Contains(rec.Body.String(), tt.wantBody) {
+				t.Errorf("body = %q, want to contain %q", rec.Body.String(), tt.wantBody)
+			}
+		})
+	}
 }

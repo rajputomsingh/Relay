@@ -1,11 +1,23 @@
 package auth
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/rajputomsingh/relay/internal/tenant"
 )
+
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+func writeAuthError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(errorResponse{Error: message})
+}
 
 // Middleware authenticates every request except those whose path is in
 // public, resolves the presented key to a TenantID, and injects it into
@@ -27,12 +39,20 @@ func Middleware(r Resolver, public []string) func(http.Handler) http.Handler {
 			}
 			key, ok := bearer(req.Header.Get("Authorization"))
 			if !ok {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				writeAuthError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
 			tid, err := r.Resolve(req.Context(), key)
 			if err != nil {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				if errors.Is(err, ErrAPIKeyStoreUnavailable) {
+					writeAuthError(
+						w,
+						http.StatusServiceUnavailable,
+						"authentication temporarily unavailable",
+					)
+					return
+				}
+				writeAuthError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
 			ctx := tenant.WithTenant(req.Context(), tid)

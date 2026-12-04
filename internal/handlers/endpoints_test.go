@@ -91,7 +91,7 @@ func (f *fakeEndpointsStore) Disable(_ context.Context, tenantID string, id bson
 
 func newEndpointsTestMux(store endpointsStore) http.Handler {
 	mux := http.NewServeMux()
-	NewEndpointsHandler(store, testAPIKey).Register(mux)
+	NewEndpointsHandler(store).Register(mux)
 	return auth.Middleware(
 		auth.LegacyResolver{Key: testAPIKey, Tenant: tenant.TenantID(testTenantID)},
 		nil,

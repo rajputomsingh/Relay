@@ -59,17 +59,14 @@ func TestSDKAgainstRealHandlers(t *testing.T) {
 	fanout := delivery.NewFanout(events, endpointsCol, deliveries, aggregator, nil)
 
 	eventsHandler := handlers.NewEventsHandler(
-		events, deliveries, apiKey, fanout, aggregator,
+		events, deliveries, fanout, aggregator,
 	)
 	inspectionHandler := handlers.NewInspectionHandler(
-		events, attempts, deliveries, apiKey,
+		events, attempts, deliveries,
 	)
-	endpointsHandler := handlers.NewEndpointsHandler(
-		endpoints.NewStore(endpointsCol),
-		apiKey,
-	)
+	endpointsHandler := handlers.NewEndpointsHandler(endpoints.NewStore(endpointsCol))
 
-	eventsListHandler := handlers.NewEventsListHandler(events, apiKey)
+	eventsListHandler := handlers.NewEventsListHandler(events)
 
 	mux := http.NewServeMux()
 	eventsHandler.Register(mux)

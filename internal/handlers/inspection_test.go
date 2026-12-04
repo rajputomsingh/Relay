@@ -74,8 +74,7 @@ func (f *fakeInspectionStore) ListDeliveries(
 
 func newInspectionTestHandler(store inspectionStore) *InspectionHandler {
 	return &InspectionHandler{
-		store:  store,
-		apiKey: testAPIKey,
+		store: store,
 	}
 }
 
