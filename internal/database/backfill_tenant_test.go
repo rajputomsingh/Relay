@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,6 +114,53 @@ func TestApplyLegacyTenantBackfillIsResumableAndPreservesOwnedRecords(t *testing
 		if got := doc["tenant_id"]; got != "tenant-acme" {
 			t.Fatalf("%s tenant_id = %v, want tenant-acme", collectionName, got)
 		}
+	}
+}
+
+func TestApplyLegacyTenantBackfillReturnsFreshReportAfterPartialFailure(t *testing.T) {
+	db := newTenantBackfillTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	eventID := bson.NewObjectID()
+	endpointID := bson.NewObjectID()
+	if _, err := db.Collection("events").InsertOne(ctx, bson.M{
+		"_id": eventID, "payload": "legacy event",
+	}); err != nil {
+		t.Fatalf("insert legacy event: %v", err)
+	}
+	if _, err := db.Collection("endpoint_records").InsertOne(ctx, bson.M{
+		"_id": endpointID, "payload": "legacy endpoint",
+	}); err != nil {
+		t.Fatalf("insert legacy endpoint: %v", err)
+	}
+
+	// A MongoDB view is readable by the preflight inspection but cannot be
+	// updated. This makes the events update succeed and the endpoints update
+	// fail deterministically, leaving a genuine partial migration state.
+	if err := db.CreateView(ctx, "endpoints", "endpoint_records", mongo.Pipeline{}); err != nil {
+		t.Fatalf("create read-only endpoints view: %v", err)
+	}
+
+	report, err := ApplyLegacyTenantBackfill(ctx, db, "tenant-acme")
+	if err == nil {
+		t.Fatal("expected the endpoints update to fail against a read-only view")
+	}
+	if !strings.Contains(err.Error(), "backfill endpoints") {
+		t.Fatalf("expected endpoints update error, got: %v", err)
+	}
+	if report.Complete {
+		t.Fatalf("partial migration must not be reported complete: %+v", report)
+	}
+	if len(report.Collections) != len(legacyTenantCollections) {
+		t.Fatalf("expected refreshed collection report for all collections, got: %+v", report.Collections)
+	}
+
+	if got := report.Collections[0]; got.Collection != "events" || got.Owned != 1 || got.Unowned != 0 {
+		t.Fatalf("events report should reflect the successful first update; got: %+v", got)
+	}
+	if got := report.Collections[1]; got.Collection != "endpoints" || got.Owned != 0 || got.Unowned != 1 {
+		t.Fatalf("endpoints report should reflect the failed second update; got: %+v", got)
 	}
 }
 

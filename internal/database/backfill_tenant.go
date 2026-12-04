@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -218,7 +219,16 @@ func ApplyLegacyTenantBackfill(
 
 	for _, collectionName := range legacyTenantCollections {
 		if err := ctx.Err(); err != nil {
-			return report, fmt.Errorf("backfill %s: %w", collectionName, err)
+			refreshed, refreshErr := inspectLegacyTenantBackfillAfterFailure(db, report.TenantID)
+			if refreshErr != nil {
+				return report, fmt.Errorf(
+					"backfill %s: %w; refresh migration report: %v",
+					collectionName,
+					err,
+					refreshErr,
+				)
+			}
+			return refreshed, fmt.Errorf("backfill %s: %w", collectionName, err)
 		}
 
 		_, err := db.Collection(collectionName).UpdateMany(
@@ -227,13 +237,30 @@ func ApplyLegacyTenantBackfill(
 			bson.M{"$set": bson.M{"tenant_id": report.TenantID}},
 		)
 		if err != nil {
-			return report, fmt.Errorf("backfill %s: %w", collectionName, err)
+			refreshed, refreshErr := inspectLegacyTenantBackfillAfterFailure(db, report.TenantID)
+			if refreshErr != nil {
+				return report, fmt.Errorf(
+					"backfill %s: %w; refresh migration report: %v",
+					collectionName,
+					err,
+					refreshErr,
+				)
+			}
+			return refreshed, fmt.Errorf("backfill %s: %w", collectionName, err)
 		}
 	}
 
 	verified, err := InspectLegacyTenantBackfill(ctx, db, report.TenantID)
 	if err != nil {
-		return report, fmt.Errorf("verify tenant backfill after apply: %w", err)
+		refreshed, refreshErr := inspectLegacyTenantBackfillAfterFailure(db, report.TenantID)
+		if refreshErr != nil {
+			return report, fmt.Errorf(
+				"verify tenant backfill after apply: %w; refresh migration report: %v",
+				err,
+				refreshErr,
+			)
+		}
+		return refreshed, fmt.Errorf("verify tenant backfill after apply: %w", err)
 	}
 	if !verified.Complete {
 		return verified, fmt.Errorf(
@@ -253,6 +280,18 @@ func BackfillLegacyTenant(
 ) error {
 	_, err := ApplyLegacyTenantBackfill(ctx, db, legacyTenant)
 	return err
+}
+
+// inspectLegacyTenantBackfillAfterFailure uses an independent, bounded context
+// so a cancelled migration can still report the database state reached before
+// the cancellation. The caller retains the original migration error.
+func inspectLegacyTenantBackfillAfterFailure(
+	db *mongo.Database,
+	legacyTenant string,
+) (LegacyTenantBackfillReport, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return InspectLegacyTenantBackfill(ctx, db, legacyTenant)
 }
 
 func validTenantIDFilter() bson.M {
