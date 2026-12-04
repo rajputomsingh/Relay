@@ -53,9 +53,16 @@ func TestApplyLegacyTenantBackfillIsResumableAndPreservesOwnedRecords(t *testing
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	eventID := bson.NewObjectID()
+	endpointID := bson.NewObjectID()
+	documents := map[string]bson.M{
+		"events":            {"_id": eventID, "payload": "legacy"},
+		"endpoints":         {"_id": endpointID, "payload": "legacy"},
+		"deliveries":        {"_id": bson.NewObjectID(), "event_id": eventID, "endpoint_id": endpointID},
+		"delivery_attempts": {"_id": bson.NewObjectID(), "event_id": eventID, "endpoint_id": endpointID},
+	}
 	for _, collectionName := range legacyTenantCollections {
-		collection := db.Collection(collectionName)
-		if _, err := collection.InsertOne(ctx, bson.M{"_id": "unowned-" + collectionName, "payload": "legacy"}); err != nil {
+		if _, err := db.Collection(collectionName).InsertOne(ctx, documents[collectionName]); err != nil {
 			t.Fatalf("insert unowned document into %s: %v", collectionName, err)
 		}
 	}
@@ -100,7 +107,7 @@ func TestApplyLegacyTenantBackfillIsResumableAndPreservesOwnedRecords(t *testing
 	}
 	for _, collectionName := range legacyTenantCollections {
 		var doc bson.M
-		if err := db.Collection(collectionName).FindOne(ctx, bson.M{"_id": "unowned-" + collectionName}).Decode(&doc); err != nil {
+		if err := db.Collection(collectionName).FindOne(ctx, bson.M{"_id": documents[collectionName]["_id"]}).Decode(&doc); err != nil {
 			t.Fatalf("read backfilled document from %s: %v", collectionName, err)
 		}
 		if got := doc["tenant_id"]; got != "tenant-acme" {

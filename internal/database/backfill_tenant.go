@@ -158,6 +158,14 @@ func InspectLegacyTenantBackfill(
 		totalInvalid += invalid
 	}
 
+	relationshipBlockers, err := inspectLegacyTenantRelationships(ctx, db, legacyTenant)
+	if err != nil {
+		return LegacyTenantBackfillReport{}, fmt.Errorf(
+			"inspect tenant relationships: %w", err,
+		)
+	}
+	report.Blockers = append(report.Blockers, relationshipBlockers...)
+
 	if totalInvalid > 0 {
 		report.Blockers = append(report.Blockers, fmt.Sprintf(
 			"%d documents contain a malformed tenant_id value; resolve these manually before migration",
