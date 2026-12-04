@@ -116,6 +116,76 @@ func TestApplyLegacyTenantBackfillIsResumableAndPreservesOwnedRecords(t *testing
 	}
 }
 
+func TestApplyLegacyTenantBackfillResumesPartiallyMigratedDatabase(t *testing.T) {
+	db := newTenantBackfillTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	eventID := bson.NewObjectID()
+	endpointID := bson.NewObjectID()
+
+	// Simulate an interrupted migration that completed the events collection
+	// before stopping. The remaining collections still have legacy ownership.
+	if _, err := db.Collection("events").InsertOne(ctx, bson.M{
+		"_id":       eventID,
+		"tenant_id": "tenant-acme",
+		"payload":   "event",
+	}); err != nil {
+		t.Fatalf("insert partially migrated event: %v", err)
+	}
+	if _, err := db.Collection("endpoints").InsertOne(ctx, bson.M{
+		"_id":     endpointID,
+		"payload": "endpoint",
+	}); err != nil {
+		t.Fatalf("insert unowned endpoint: %v", err)
+	}
+	if _, err := db.Collection("deliveries").InsertOne(ctx, bson.M{
+		"_id":         bson.NewObjectID(),
+		"event_id":    eventID,
+		"endpoint_id": endpointID,
+		"payload":     "delivery",
+	}); err != nil {
+		t.Fatalf("insert unowned delivery: %v", err)
+	}
+	if _, err := db.Collection("delivery_attempts").InsertOne(ctx, bson.M{
+		"_id":         bson.NewObjectID(),
+		"event_id":    eventID,
+		"endpoint_id": endpointID,
+		"payload":     "attempt",
+	}); err != nil {
+		t.Fatalf("insert unowned delivery attempt: %v", err)
+	}
+
+	plan, err := InspectLegacyTenantBackfill(ctx, db, "tenant-acme")
+	if err != nil {
+		t.Fatalf("inspect partially migrated database: %v", err)
+	}
+	if !plan.SafeToApply || plan.Complete {
+		t.Fatalf("expected safe, incomplete migration plan; got: %+v", plan)
+	}
+	if plan.Collections[0].Owned != 1 || plan.Collections[0].Unowned != 0 {
+		t.Fatalf("events should already be migrated: %+v", plan.Collections[0])
+	}
+
+	resumed, err := ApplyLegacyTenantBackfill(ctx, db, "tenant-acme")
+	if err != nil {
+		t.Fatalf("resume tenant backfill: %v", err)
+	}
+	if !resumed.Complete {
+		t.Fatalf("expected resumed migration to complete; got: %+v", resumed)
+	}
+
+	for _, collectionName := range legacyTenantCollections {
+		var doc bson.M
+		if err := db.Collection(collectionName).FindOne(ctx, bson.M{}).Decode(&doc); err != nil {
+			t.Fatalf("read migrated document from %s: %v", collectionName, err)
+		}
+		if got := doc["tenant_id"]; got != "tenant-acme" {
+			t.Errorf("%s tenant_id = %v, want tenant-acme", collectionName, got)
+		}
+	}
+}
+
 func TestApplyLegacyTenantBackfillBlocksMixedTenantOwnership(t *testing.T) {
 	db := newTenantBackfillTestDB(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
