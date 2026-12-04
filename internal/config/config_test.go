@@ -20,6 +20,7 @@ func setValidEnvironment(t *testing.T) {
 		"RELAY_WORKER_CONCURRENCY":     "4",
 		"RELAY_MAX_DELIVERY_ATTEMPTS":  "8",
 		"RELAY_WEBHOOK_SIGNING_SECRET": "",
+		"RELAY_METRICS_API_KEY":        "metrics-operator-key-0123456789abcdef",
 	}
 
 	for key, value := range values {
@@ -438,5 +439,52 @@ func TestLoadAcceptsLegacyTenantID(t *testing.T) {
 	}
 	if cfg.LegacyTenantIDValue != "legacy" {
 		t.Fatalf("LegacyTenantIDValue = %q, want legacy", cfg.LegacyTenantIDValue)
+	}
+}
+
+func TestLoadAcceptsMetricsOperatorKey(t *testing.T) {
+	setValidEnvironment(t)
+
+	const metricsKey = "metrics-operator-key-0123456789abcdef"
+	t.Setenv("RELAY_METRICS_API_KEY", metricsKey)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() returned unexpected error: %v", err)
+	}
+
+	if cfg.RelayMetricsAPIKey != metricsKey {
+		t.Fatalf(
+			"RelayMetricsAPIKey = %q, want configured metrics key",
+			cfg.RelayMetricsAPIKey,
+		)
+	}
+}
+
+func TestLoadRejectsMissingMetricsOperatorKey(t *testing.T) {
+	setValidEnvironment(t)
+	t.Setenv("RELAY_METRICS_API_KEY", "")
+
+	_, err := Load()
+	if err == nil {
+		t.Fatal("Load() accepted missing RELAY_METRICS_API_KEY")
+	}
+
+	if !strings.Contains(err.Error(), "RELAY_METRICS_API_KEY") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestLoadRejectsShortMetricsOperatorKey(t *testing.T) {
+	setValidEnvironment(t)
+	t.Setenv("RELAY_METRICS_API_KEY", "short")
+
+	_, err := Load()
+	if err == nil {
+		t.Fatal("Load() accepted a short metrics operator key")
+	}
+
+	if !strings.Contains(err.Error(), "RELAY_METRICS_API_KEY") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

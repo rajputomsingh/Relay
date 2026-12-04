@@ -295,7 +295,7 @@ paths:
           schema:
             type: string
       security:
-      - ApiKeyAuth: []
+      - OperatorApiKeyAuth: []
       summary: Prometheus metrics
       tags:
       - metrics
@@ -926,6 +926,10 @@ paths:
       - health
 securityDefinitions:
   ApiKeyAuth:
+    in: header
+    name: Authorization
+    type: apiKey
+  OperatorApiKeyAuth:
     in: header
     name: Authorization
     type: apiKey

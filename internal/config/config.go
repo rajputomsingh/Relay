@@ -18,38 +18,39 @@ type Config struct {
 	MongoURI             string
 	MongoDatabase        string
 	RelayAPIKey          string
+	RelayMetricsAPIKey   string
 	WebhookURL           string
 	WorkerPollSeconds    int
 	WorkerConcurrency    int
 	MaxDeliveryAttempts  int
 	WebhookSigningSecret string
+
 	// AllowPrivateWebhookURLs permits RFC 1918, loopback, and link-local
-	// destinations for RELAY_WEBHOOK_URL. Default false (SSRF protection).
-	// Set true only for local development or when the operator controls
-	// the network topology.
+	// destinations for RELAY_WEBHOOK_URL. Default false.
 	AllowPrivateWebhookURLs bool
+
 	// LegacyTenantIDValue is the explicit tenant mapping for the legacy
-	// RELAY_API_KEY (RFC #76). Required when RELAY_API_KEY is set.
+	// RELAY_API_KEY. Required when RELAY_API_KEY is set.
 	LegacyTenantIDValue string
 }
 
 func Load() (Config, error) {
-	// .env is a local-development fallback: godotenv.Load never overrides
-	// variables that are already set in the process environment, so an
-	// explicit export always wins over the file. A missing file is fine;
-	// an existing file with invalid syntax is a hard, named error.
+	// .env is a local-development fallback. Existing process environment
+	// variables take precedence over values in the file.
 	if err := godotenv.Load(); err != nil &&
 		!errors.Is(err, os.ErrNotExist) {
 		return Config{}, fmt.Errorf("failed to load .env file: %w", err)
 	}
 
 	cfg := Config{
-		Environment:   getEnv("APP_ENV", "development"),
-		Port:          getEnv("PORT", "8080"),
-		MongoURI:      strings.TrimSpace(os.Getenv("MONGODB_URI")),
-		MongoDatabase: getEnv("MONGODB_DATABASE", "relay"),
-		RelayAPIKey:   strings.TrimSpace(os.Getenv("RELAY_API_KEY")),
-		WebhookURL:    strings.TrimSpace(os.Getenv("RELAY_WEBHOOK_URL")),
+		Environment:         getEnv("APP_ENV", "development"),
+		Port:                getEnv("PORT", "8080"),
+		MongoURI:            strings.TrimSpace(os.Getenv("MONGODB_URI")),
+		MongoDatabase:       getEnv("MONGODB_DATABASE", "relay"),
+		RelayAPIKey:         strings.TrimSpace(os.Getenv("RELAY_API_KEY")),
+		RelayMetricsAPIKey:  strings.TrimSpace(os.Getenv("RELAY_METRICS_API_KEY")),
+		WebhookURL:          strings.TrimSpace(os.Getenv("RELAY_WEBHOOK_URL")),
+		LegacyTenantIDValue: strings.TrimSpace(os.Getenv("RELAY_LEGACY_TENANT_ID")),
 	}
 
 	port, err := strconv.Atoi(cfg.Port)
@@ -60,20 +61,26 @@ func Load() (Config, error) {
 	if cfg.MongoURI == "" {
 		return Config{}, errors.New("MONGODB_URI is required")
 	}
+
 	if cfg.MongoDatabase == "" {
 		return Config{}, errors.New("MONGODB_DATABASE is required")
 	}
+
 	if len(cfg.RelayAPIKey) < 32 {
-		return Config{}, errors.New("RELAY_API_KEY must contain at least 32 characters")
+		return Config{}, errors.New(
+			"RELAY_API_KEY must contain at least 32 characters",
+		)
 	}
 
-	// PR #172: explicit, deterministic legacy tenant mapping (RFC #76).
-	// Required whenever RELAY_API_KEY is set, so no request can be
-	// silently assigned to an arbitrary tenant.
-	cfg.LegacyTenantIDValue = strings.TrimSpace(os.Getenv("RELAY_LEGACY_TENANT_ID"))
-	if cfg.RelayAPIKey != "" && cfg.LegacyTenantIDValue == "" {
+	if cfg.LegacyTenantIDValue == "" {
 		return Config{}, errors.New(
 			"RELAY_LEGACY_TENANT_ID must be set when RELAY_API_KEY is configured (RFC #76)",
+		)
+	}
+
+	if len(cfg.RelayMetricsAPIKey) < 32 {
+		return Config{}, errors.New(
+			"RELAY_METRICS_API_KEY must contain at least 32 characters",
 		)
 	}
 
@@ -83,7 +90,7 @@ func Load() (Config, error) {
 		return Config{}, errors.New("invalid APP_ENV value")
 	}
 
-	// SSRF defense: private destination addresses are off by default.
+	// SSRF defense: private destination addresses are disabled by default.
 	allowPrivate, err := strconv.ParseBool(
 		getEnv("RELAY_WEBHOOK_URL_ALLOW_PRIVATE", "false"),
 	)
@@ -97,7 +104,8 @@ func Load() (Config, error) {
 	// Destination URL validation.
 	if cfg.WebhookURL != "" {
 		u, err := url.ParseRequestURI(cfg.WebhookURL)
-		if err != nil || u.Hostname() == "" ||
+		if err != nil ||
+			u.Hostname() == "" ||
 			(u.Scheme != "https" && u.Scheme != "http") ||
 			u.User != nil {
 			return Config{}, errors.New(
@@ -113,7 +121,9 @@ func Load() (Config, error) {
 
 		if !cfg.AllowPrivateWebhookURLs {
 			if ip := net.ParseIP(u.Hostname()); ip != nil {
-				if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				if ip.IsPrivate() ||
+					ip.IsLoopback() ||
+					ip.IsLinkLocalUnicast() {
 					return Config{}, errors.New(
 						"RELAY_WEBHOOK_URL resolves to a private, loopback, or link-local address; " +
 							"set RELAY_WEBHOOK_URL_ALLOW_PRIVATE=true to allow this",
@@ -126,7 +136,9 @@ func Load() (Config, error) {
 	cfg.WorkerPollSeconds, err = strconv.Atoi(
 		getEnv("RELAY_WORKER_POLL_SECONDS", "2"),
 	)
-	if err != nil || cfg.WorkerPollSeconds < 1 || cfg.WorkerPollSeconds > 60 {
+	if err != nil ||
+		cfg.WorkerPollSeconds < 1 ||
+		cfg.WorkerPollSeconds > 60 {
 		return Config{}, errors.New(
 			"RELAY_WORKER_POLL_SECONDS must be between 1 and 60",
 		)
@@ -135,7 +147,9 @@ func Load() (Config, error) {
 	cfg.WorkerConcurrency, err = strconv.Atoi(
 		getEnv("RELAY_WORKER_CONCURRENCY", "4"),
 	)
-	if err != nil || cfg.WorkerConcurrency < 1 || cfg.WorkerConcurrency > 32 {
+	if err != nil ||
+		cfg.WorkerConcurrency < 1 ||
+		cfg.WorkerConcurrency > 32 {
 		return Config{}, errors.New(
 			"RELAY_WORKER_CONCURRENCY must be between 1 and 32",
 		)
@@ -144,7 +158,9 @@ func Load() (Config, error) {
 	cfg.MaxDeliveryAttempts, err = strconv.Atoi(
 		getEnv("RELAY_MAX_DELIVERY_ATTEMPTS", "8"),
 	)
-	if err != nil || cfg.MaxDeliveryAttempts < 1 || cfg.MaxDeliveryAttempts > 20 {
+	if err != nil ||
+		cfg.MaxDeliveryAttempts < 1 ||
+		cfg.MaxDeliveryAttempts > 20 {
 		return Config{}, errors.New(
 			"RELAY_MAX_DELIVERY_ATTEMPTS must be between 1 and 20",
 		)
@@ -160,6 +176,7 @@ func Load() (Config, error) {
 				"RELAY_WEBHOOK_SIGNING_SECRET must contain at least 32 characters",
 			)
 		}
+
 		if cfg.WebhookURL == "" {
 			return Config{}, errors.New(
 				"RELAY_WEBHOOK_SIGNING_SECRET requires RELAY_WEBHOOK_URL",
@@ -168,7 +185,6 @@ func Load() (Config, error) {
 	}
 
 	// Production requires signing when a webhook URL is configured.
-	// Delivering unsigned webhooks in production is a security defect.
 	if cfg.Environment == "production" &&
 		cfg.WebhookURL != "" &&
 		cfg.WebhookSigningSecret == "" {

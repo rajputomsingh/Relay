@@ -1,207 +1,497 @@
-# Deployment Guide
+  # Deployment Guide
 
-This guide covers running Relay in a production environment using Docker and Docker Compose.
+  This guide covers deploying Relay with Docker Compose, configuring authentication, securing the Prometheus metrics endpoint, and operating Relay in production.
 
-## Prerequisites
+  ## 1. Prerequisites
 
-- Docker Engine v24.0+
-- Docker Compose v2.20+
-- A reachable MongoDB 7 instance (or use the included Compose service)
+  Before deploying Relay, ensure you have:
 
-## Configuration
+  - Docker Engine installed.
+  - Docker Compose v2 installed.
+  - A reachable MongoDB instance.
+  - Securely generated API credentials.
+  - TLS termination configured through a reverse proxy or load balancer for production deployments.
 
-Relay reads its configuration entirely from environment variables. In production, these should be injected via your orchestrator (Kubernetes Secrets, AWS Secrets Manager, etc.) or an `.env` file passed to Docker Compose.
+  ## 2. Authentication architecture
 
-| Variable | Required | Default | Description |
-| --- | --- | --- | --- |
-| `APP_ENV` | No | `development` | Set to `production` to enable production safeguards (e.g., rejecting HTTP webhook URLs). |
-| `PORT` | No | `8080` | The port the HTTP server listens on. |
-| `MONGODB_URI` | **Yes** | - | Connection string for MongoDB. |
-| `MONGODB_DATABASE` | No | `relay` | The database name to use. |
-| `RELAY_API_KEY` | **Yes** | - | The bearer token required to access the API. |
-| `RELAY_WORKER_POLL_SECONDS` | No | `2` | How often workers poll MongoDB for pending deliveries. |
-| `RELAY_MAX_DELIVERY_ATTEMPTS` | No | `8` | Maximum retry attempts for a failed delivery. |
-| `RELAY_WORKER_CONCURRENCY` | No | `4` | Number of parallel delivery workers (1-32). |
-| `RELAY_WEBHOOK_SIGNING_SECRET` | No | - | If set, signs outbound webhooks with HMAC-SHA256 (min 32 chars). |
+  Relay separates tenant API authentication from operator-only metrics authentication.
 
-## Running with Docker Compose
+  | Component                 | Credential               | Purpose                                     |
+  | ------------------------- | ------------------------ | ------------------------------------------- |
+  | Tenant API routes         | `RELAY_API_KEY`          | Authenticates tenant API requests           |
+  | Legacy tenant mapping     | `RELAY_LEGACY_TENANT_ID` | Associates the legacy API key with a tenant |
+  | Operator metrics endpoint | `RELAY_METRICS_API_KEY`  | Authenticates requests to `GET /metrics`    |
+  | Prometheus                | Operator metrics key     | Authenticates its metrics scrape requests   |
 
-The fastest way to deploy is using the provided `docker-compose.yml`. This starts both Relay and a MongoDB 7 container.
+  The authentication boundaries are intentional:
 
-1. Create a `.env` file in the root directory:
-```bash
-RELAY_API_KEY=your-secure-production-key
-```
+  - Tenant API routes use `RELAY_API_KEY` and `RELAY_LEGACY_TENANT_ID`.
+  - `GET /metrics` uses only `RELAY_METRICS_API_KEY`.
+  - The tenant API key cannot authenticate against `/metrics`.
+  - The operator metrics key cannot authenticate against tenant API routes.
+  - The operator metrics credential must never be distributed to tenant applications.
 
-2. Build and start the services:
-```bash
-make docker-up
-# Or: docker compose up -d --build
-```
+  Both API keys must contain at least 32 characters. Generate them independently.
 
-3. Verify the service is healthy:
-```bash
-curl http://localhost:8080/healthz
-curl http://localhost:8080/readyz
-```
+  ## 3. Environment configuration
 
-## Security Hardening
-
-The provided Dockerfile uses a **distroless** base image. This image contains no shell and no package manager, drastically reducing the attack surface. It runs as the non-root user `nonroot`.
-
-Ensure that:
-1. `RELAY_API_KEY` is generated with sufficient entropy (e.g., `openssl rand -hex 32`).
-2. MongoDB is not exposed to the public internet.
-3. `RELAY_WEBHOOK_SIGNING_SECRET` is stored securely and rotated periodically.
-
-## Operations
-
-- **Liveness:** Use `GET /healthz`. If this fails, restart the container.
-- **Readiness:** Use `GET /readyz`. If this fails, Relay cannot connect to MongoDB and should not receive traffic.
-- **Logs:** Relay outputs structured JSON logs to stdout. Use `docker logs relay-app -f` or your log aggregator to view them.
-
-## Troubleshooting
-
-The commands below assume you run them from the repository root, where `docker-compose.yml` lives.
-
-### MongoDB connection fails or `readyz` returns 503
-
-**Symptom:** Relay exits at startup or stays up but `GET /readyz` returns `503` with `{"status":"not_ready"}`. Logs contain `failed to ping mongo` or `failed to initialize mongo client`.
-
-**Likely cause:** The connection string is malformed, MongoDB is not reachable, or credentials contain characters that must be percent-encoded.
-
-The MongoDB driver parses `MONGODB_URI` as a standard connection string. If the username or password contains reserved characters such as `@`, `:`, `/`, `?`, `#`, or `%`, the URI is split incorrectly. For example, the password `p@ss:w/rd` must be encoded as `p%40ss%3Aw%2Frd`:
-
-```text
-mongodb://relay_user:p%40ss%3Aw%2Frd@db.example.com:27017/relay?authSource=admin
-```
-
-Note that the included `docker-compose.yml` sets `MONGODB_URI=mongodb://mongo:27017` inside the Relay container. Editing `MONGODB_URI` in `.env` has no effect on that container because the Compose `environment` block takes precedence. To point the container at an external MongoDB, change the `MONGODB_URI` value in `docker-compose.yml` itself.
-
-**Resolution:**
-- Percent-encode reserved characters in the username and password before building the URI. On most systems you can use:
+  Copy the example environment file:
 
   ```bash
-  python3 -c "import urllib.parse; print(urllib.parse.quote('p@ss:w/rd', safe=''))"
+  cp .env.example .env
   ```
 
-- If you need credentials for the bundled MongoDB, note that the Compose service currently starts without authentication; the URI `mongodb://mongo:27017` is correct for that setup.
-- When Relay runs in a container, `localhost` refers to the container itself, not your host. Use the Compose service name (`mongo`) or a reachable host address.
+  Configure the required variables:
 
-**Diagnostic commands:**
+  ```dotenv
+  APP_ENV=production
+  PORT=8080
 
-```bash
-docker compose ps
-docker compose logs relay
-docker compose logs mongo
-curl -i http://localhost:8080/readyz
-docker compose exec mongo mongosh --quiet --eval 'db.runCommand({ ping: 1 })'
-```
+  MONGODB_URI=mongodb://mongo:27017
+  MONGODB_DATABASE=relay
 
-### Port already in use
+  # Tenant API authentication
+  RELAY_API_KEY=<your-tenant-api-key>
+  RELAY_LEGACY_TENANT_ID=<your-tenant-id>
 
-**Symptom:** `docker compose up` fails with an error such as `Bind for 0.0.0.0:8080 failed: port is already allocated`, or `27017` is already in use.
+  # Independent operator authentication for GET /metrics
+  RELAY_METRICS_API_KEY=<your-operator-metrics-key>
+  ```
 
-**Likely cause:** Another process, container, or a locally installed MongoDB is already listening on the port that Compose wants to publish (`8080` for Relay, `27017` for MongoDB).
+  Do not commit `.env` or place real credentials in source control.
 
-**Resolution:** Stop the conflicting process, or change the *host* side of the port mapping in `docker-compose.yml`. For example, to publish Relay on host port `8081` while keeping it on `8080` inside the container:
+  ### Required authentication variables
 
-```yaml
-ports:
-  - "8081:8080"
-```
+  | Variable                 | Required | Description                                                                  |
+  | ------------------------ | -------- | ---------------------------------------------------------------------------- |
+  | `RELAY_API_KEY`          | Yes      | Tenant API bearer token. Minimum 32 characters.                              |
+  | `RELAY_LEGACY_TENANT_ID` | Yes      | Tenant identifier associated with the legacy API key.                        |
+  | `RELAY_METRICS_API_KEY`  | Yes      | Independent operator bearer token for `GET /metrics`. Minimum 32 characters. |
 
-Only the left-hand value needs to change when the container port stays the same. If you also change the application's `PORT`, update both sides of the mapping and the `PORT` environment variable. MongoDB's container port can stay `27017` because Relay reaches it over the Compose network at `mongo:27017`.
+  `RELAY_LEGACY_TENANT_ID` is an identifier, not a secret or API key. It must correspond to the tenant associated with the legacy API key.
 
-**Diagnostic commands:**
+  ## 4. Generating credentials
 
-```bash
-docker compose ps
-docker ps --format 'table {{.Names}}\t{{.Ports}}'
-# Linux / macOS
-lsof -i :8080
-lsof -i :27017
-# Windows (PowerShell or cmd)
-netstat -ano | findstr :8080
-netstat -ano | findstr :27017
-```
+  Generate two independent credentials.
 
-On Windows, take the PID from `netstat` and identify the process with `tasklist /FI "PID eq <pid>"`.
+  ### Linux / macOS
 
-### Volume mounting problems on Windows
+  ```bash
+  openssl rand -hex 32
+  openssl rand -hex 32
+  ```
 
-**Symptom:** MongoDB keeps restarting, data does not persist, or the monitoring containers fail to start because a mounted file cannot be read. Common messages include `not a directory`, `permission denied`, or Grafana provisioning errors.
+  Use the first value for `RELAY_API_KEY` and the second value for `RELAY_METRICS_API_KEY`.
 
-**Likely cause:** Docker Desktop on Windows can only bind-mount files from drives shared with the Docker VM. The monitoring stack bind-mounts `prometheus.yml`, `grafana-dashboard.json`, and `grafana-datasource.yml` from the repo, so the repo must live on a shared drive. Windows line endings (CRLF) in the YAML files can also break provisioning.
+  The two values must be different.
 
-**Resolution:**
-- In Docker Desktop, enable file sharing for the drive that contains the repository, then restart Docker Desktop.
-- Clone the repository under a shared location such as `C:\Users\<name>\Relay` and run `docker compose` from the repository root so the relative bind-mount paths resolve.
-- If a YAML file was edited on Windows, ensure it uses LF line endings before restarting the monitoring stack.
-- The `mongo_data` volume is a named volume managed by Docker, not a bind mount. If it was created by an incompatible MongoDB version and MongoDB exits on startup, you may need to reset it. See [Resetting MongoDB data](#resetting-mongodb-data-destructive).
+  ### Windows PowerShell
 
-**Diagnostic commands:**
+  ```powershell
+  $tenantKey = [System.Convert]::ToHexString(
+      [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+  ).ToLowerInvariant()
 
-```bash
-docker compose ps
-docker compose logs mongo
-docker volume ls
-docker volume inspect relay_mongo_data
-```
+  $metricsKey = [System.Convert]::ToHexString(
+      [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+  ).ToLowerInvariant()
 
-### Resetting MongoDB data (destructive)
+  Write-Host "RELAY_API_KEY=$tenantKey"
+  Write-Host "RELAY_METRICS_API_KEY=$metricsKey"
+  ```
 
-> **Warning:** The command below permanently deletes the `mongo_data` volume and all stored MongoDB data. This cannot be undone. Only run it when you intend to reset the database.
+  Store these credentials securely and configure them in your deployment environment.
 
-```bash
-docker compose down -v
-```
+  Do not reuse the tenant credential for Prometheus.
 
-### Relay container exits or cannot reach MongoDB
+  ## 5. Configuring Prometheus authentication
 
-**Symptom:** `relay-app` restarts repeatedly or stops immediately after `docker compose up`. Logs show `invalid configuration`.
+  Prometheus authenticates against Relay's `/metrics` endpoint using the dedicated operator credential.
 
-**Likely cause:** Configuration validation failed. Common cases:
-- `RELAY_API_KEY must contain at least 32 characters`. The fallback in `docker-compose.yml` is `${RELAY_API_KEY:-dev-secret-api-key}`, which is shorter than 32 characters, so Compose starts but Relay exits unless you provide a key of at least 32 characters in `.env`.
-- `MONGODB_URI is required` or `PORT must be between 1 and 65535`.
-- Relay cannot reach `mongo` because the MongoDB container is unhealthy or still starting.
+  The repository's `prometheus.yml` should contain:
 
-**Resolution:**
-- Generate a key with `openssl rand -hex 32`, then copy the output into the repository root `.env` as `RELAY_API_KEY=<generated-value>`. Compose reads this file to substitute `${RELAY_API_KEY}`.
-- Wait for the MongoDB healthcheck to pass. The `relay` service depends on `mongo` being healthy, but a failing healthcheck prevents Relay from starting at all.
-- Remember that the Relay image is distroless and has no shell, so `docker compose exec relay sh` will fail. Use `docker compose logs relay` and host-side `curl` for diagnosis.
+  ```yaml
+  scrape_configs:
+    - job_name: "relay"
+      scrape_interval: 15s
+      metrics_path: /metrics
+      scheme: http
 
-**Diagnostic commands:**
+      authorization:
+        type: Bearer
+        credentials_file: /etc/prometheus/secrets/relay_metrics_api_key
 
-```bash
-docker compose ps
-docker compose logs relay
-docker compose logs mongo
-docker compose config
-docker inspect --format '{{.State.Health.Status}}' relay-mongo
-curl -i http://localhost:8080/healthz
-curl -i http://localhost:8080/readyz
-```
+      static_configs:
+        - targets: ["host.docker.internal:8080"]
+  ```
 
-### Prometheus cannot scrape Relay metrics
+  The credentials file must contain exactly the same value as `RELAY_METRICS_API_KEY`.
 
-**Symptom:** Relay is healthy, but in Prometheus the `relay` target under **Status > Targets** shows as down with an authentication error such as `401 Unauthorized`.
+  ### Create the Prometheus secret file
 
-**Likely cause:** The `/metrics` endpoint requires Bearer authentication, and the credential Prometheus sends must match Relay's `RELAY_API_KEY`. `docker-compose.yml` takes the key from the `RELAY_API_KEY` environment variable (via `.env`), while `prometheus.yml` stores its own credential under `scrape_configs[].authorization.credentials`. These are two separate values, so changing one without the other breaks scraping.
+  Create the host-side directory:
 
-**Resolution:**
-- Keep the two values identical: the `RELAY_API_KEY` in `.env` must match the `credentials` value in `prometheus.yml`. When you rotate one, update the other in the same change.
-- `prometheus.yml` ships with a development placeholder under `authorization.credentials`; it is already a valid 32-character value. Either set `RELAY_API_KEY` in `.env` to that same value, or replace both with your own 32+ character secret. There is no automatic link between the two files, so update them together.
-- Relay rejects keys shorter than 32 characters, so the Compose fallback `dev-secret-api-key` cannot be used.
-- Also ensure Relay is reachable from the Prometheus container at `host.docker.internal:8080`. If it is not, the target will show as down even when the credential matches.
-- After editing either file, restart the affected services: `docker compose up -d relay` for the app and `docker compose -f docker-compose.monitoring.yml up -d prometheus` for the scraper.
+  **Linux / macOS**
 
-**Diagnostic commands:**
+  ```bash
+  mkdir -p monitoring/secrets
 
-```bash
-docker compose -f docker-compose.monitoring.yml logs prometheus
-curl -i -H "Authorization: Bearer <your-relay-api-key>" http://localhost:8080/metrics
-```
+  printf '%s' "$RELAY_METRICS_API_KEY" \
+    > monitoring/secrets/relay_metrics_api_key
 
-Then verify the target under Prometheus **Status > Targets**.
+  chmod 600 monitoring/secrets/relay_metrics_api_key
+  ```
 
+  **Windows PowerShell**
+
+  First, ensure the operator key is available in the current PowerShell session:
+
+  ```powershell
+  $env:RELAY_METRICS_API_KEY = "<your-operator-metrics-key>"
+  ```
+
+  Then create the secret file:
+
+  ```powershell
+  New-Item -ItemType Directory -Force .\monitoring\secrets |
+      Out-Null
+
+  [System.IO.File]::WriteAllText(
+      (Join-Path $PWD "monitoring/secrets/relay_metrics_api_key"),
+      $env:RELAY_METRICS_API_KEY
+  )
+  ```
+
+  The file must contain the same credential configured in Relay.
+
+  The `monitoring/secrets/` directory is excluded from version control. Never commit the generated secret file.
+
+  ### Docker Compose secret mount
+
+  The monitoring Compose configuration mounts the file read-only:
+
+  ```yaml
+  volumes:
+    - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    - ./monitoring/secrets/relay_metrics_api_key:/etc/prometheus/secrets/relay_metrics_api_key:ro
+  ```
+
+  The path inside the container must match the path configured in `prometheus.yml`.
+
+  ## 6. Deploying with Docker Compose
+
+  Ensure `.env` contains all required variables:
+
+  ```dotenv
+  RELAY_API_KEY=<your-tenant-api-key>
+  RELAY_LEGACY_TENANT_ID=<your-tenant-id>
+  RELAY_METRICS_API_KEY=<your-operator-metrics-key>
+  ```
+
+  Create the Prometheus secret file as described above if you are deploying the monitoring stack.
+
+  Validate the Compose configuration:
+
+  ```bash
+  docker compose config
+  ```
+
+  Start Relay:
+
+  ```bash
+  docker compose up -d
+  ```
+
+  Check the running services:
+
+  ```bash
+  docker compose ps
+  ```
+
+  Inspect Relay logs:
+
+  ```bash
+  docker compose logs -f relay
+  ```
+
+  The Compose configuration requires the authentication variables. If `RELAY_LEGACY_TENANT_ID` or `RELAY_METRICS_API_KEY` is missing, Compose will reject the configuration instead of silently starting with incomplete authentication settings.
+
+  ## 7. Deploying the monitoring stack
+
+  Create `monitoring/secrets/relay_metrics_api_key` before starting Prometheus.
+
+  Validate the monitoring configuration:
+
+  ```bash
+  docker compose -f docker-compose.monitoring.yml config
+  ```
+
+  Start the monitoring services:
+
+  ```bash
+  docker compose -f docker-compose.monitoring.yml up -d
+  ```
+
+  Inspect Prometheus logs:
+
+  ```bash
+  docker compose -f docker-compose.monitoring.yml logs -f prometheus
+  ```
+
+  Open the Prometheus UI and navigate to:
+
+  ```text
+  http://localhost:9090/targets
+  ```
+
+  The Relay target should become healthy when:
+
+  - Relay is running and reachable.
+  - `RELAY_METRICS_API_KEY` is configured in Relay.
+  - The mounted Prometheus secret contains the same operator key.
+  - Prometheus is configured to use the correct credentials file.
+
+  ## 8. Upgrading an existing deployment
+
+  This authentication change introduces a new required operator credential and makes the legacy tenant mapping explicit.
+
+  Before upgrading an existing deployment:
+
+  1. Identify the tenant associated with the existing `RELAY_API_KEY`.
+  2. Set `RELAY_LEGACY_TENANT_ID` to that tenant's identifier.
+  3. Generate a separate operator credential for `RELAY_METRICS_API_KEY`.
+  4. Add both variables to the Relay deployment environment.
+  5. Create `monitoring/secrets/relay_metrics_api_key` with the same operator credential.
+  6. Confirm `prometheus.yml` references the new metrics secret path.
+  7. Validate both Compose configurations.
+  8. Restart Relay and Prometheus.
+
+  For example:
+
+  ```dotenv
+  RELAY_API_KEY=<existing-tenant-api-key>
+  RELAY_LEGACY_TENANT_ID=<existing-tenant-id>
+  RELAY_METRICS_API_KEY=<new-independent-operator-key>
+  ```
+
+  Do not replace the existing tenant key with the operator key.
+
+  The tenant mapping must preserve the existing tenant association. Assigning an incorrect tenant identifier can cause requests authenticated with the legacy key to be associated with the wrong tenant.
+
+  Validate before restarting:
+
+  ```bash
+  docker compose config
+
+  docker compose -f docker-compose.monitoring.yml config
+  ```
+
+  Then restart the services:
+
+  ```bash
+  docker compose up -d --force-recreate relay
+
+  docker compose -f docker-compose.monitoring.yml up -d --force-recreate prometheus
+  ```
+
+  Expect a temporary metrics scrape interruption while credentials and services are being updated.
+
+  ## 9. Credential rotation
+
+  Tenant and operator credentials are independent and can be rotated separately.
+
+  ### Rotating the operator metrics key
+
+  1. Generate a new independent operator credential.
+  2. Update `RELAY_METRICS_API_KEY` in Relay's deployment environment.
+  3. Update `monitoring/secrets/relay_metrics_api_key` with exactly the same value.
+  4. Restart Relay.
+  5. Restart Prometheus.
+  6. Verify that the Relay target becomes healthy again.
+
+  Both services must use the same credential.
+
+  With the current single-key configuration, rotating the key may temporarily interrupt Prometheus scraping. Plan the restart accordingly.
+
+  ### Rotating the tenant API key
+
+  1. Generate a new tenant API key.
+  2. Update `RELAY_API_KEY` in Relay's deployment environment.
+  3. Update the credential in every tenant application that uses it.
+  4. Restart or redeploy the affected services.
+  5. Verify tenant API requests.
+
+  Rotating the tenant API key does not require changing the Prometheus operator credential.
+
+  ## 10. Verifying authentication boundaries
+
+  The following examples assume Relay is reachable at `localhost:8080`.
+
+  ### Operator key can access metrics
+
+  ```bash
+  curl -i \
+    -H "Authorization: Bearer $RELAY_METRICS_API_KEY" \
+    http://localhost:8080/metrics
+  ```
+
+  Expected:
+
+  ```text
+  HTTP/1.1 200 OK
+  ```
+
+  ### Tenant key cannot access metrics
+
+  ```bash
+  curl -i \
+    -H "Authorization: Bearer $RELAY_API_KEY" \
+    http://localhost:8080/metrics
+  ```
+
+  Expected:
+
+  ```text
+  HTTP/1.1 401 Unauthorized
+  ```
+
+  ### Operator key cannot access tenant routes
+
+  ```bash
+  curl -i \
+    -H "Authorization: Bearer $RELAY_METRICS_API_KEY" \
+    http://localhost:8080/v1/events
+  ```
+
+  Expected:
+
+  ```text
+  HTTP/1.1 401 Unauthorized
+  ```
+
+  ### Missing credentials cannot access metrics
+
+  ```bash
+  curl -i http://localhost:8080/metrics
+  ```
+
+  Expected:
+
+  ```text
+  HTTP/1.1 401 Unauthorized
+  ```
+
+  These checks verify that tenant and operator credentials are not interchangeable.
+
+  ## 11. Troubleshooting
+
+  ### Relay refuses to start
+
+  Check that all required environment variables are configured:
+
+  - `MONGODB_URI`
+  - `RELAY_API_KEY`
+  - `RELAY_LEGACY_TENANT_ID`
+  - `RELAY_METRICS_API_KEY`
+
+  Both API keys must contain at least 32 characters.
+
+  Inspect Relay logs:
+
+  ```bash
+  docker compose logs relay
+  ```
+
+  ### Prometheus returns 401 Unauthorized
+
+  The `/metrics` endpoint requires `RELAY_METRICS_API_KEY`, not `RELAY_API_KEY`.
+
+  Verify:
+
+  1. Relay has the operator key configured.
+  2. `monitoring/secrets/relay_metrics_api_key` contains the same key.
+  3. `prometheus.yml` references `/etc/prometheus/secrets/relay_metrics_api_key`.
+  4. `docker-compose.monitoring.yml` mounts the correct host file.
+  5. Relay and Prometheus have been restarted after credential changes.
+
+  Inspect Prometheus logs:
+
+  ```bash
+  docker compose -f docker-compose.monitoring.yml logs prometheus
+  ```
+
+  Test the endpoint directly:
+
+  ```bash
+  curl -i \
+    -H "Authorization: Bearer <operator-key>" \
+    http://localhost:8080/metrics
+  ```
+
+  A successful authenticated request returns HTTP 200. Missing or invalid credentials return HTTP 401.
+
+  ### Prometheus cannot find the credentials file
+
+  Confirm that the host-side file exists:
+
+  ```text
+  monitoring/secrets/relay_metrics_api_key
+  ```
+
+  Check the volume mount in `docker-compose.monitoring.yml` and ensure the file is readable by the Prometheus container.
+
+  ### MongoDB connection fails
+
+  Verify:
+
+  - `MONGODB_URI` points to a reachable MongoDB instance.
+  - MongoDB is running and accepting connections.
+  - The Relay container can reach MongoDB over the configured Docker network.
+  - Firewall rules and network policies permit the connection.
+
+  Inspect service status:
+
+  ```bash
+  docker compose ps
+  ```
+
+  Inspect MongoDB logs:
+
+  ```bash
+  docker compose logs mongo
+  ```
+
+  ## 12. Production security checklist
+
+  Before exposing Relay to production traffic, verify:
+
+  - [ ] `RELAY_API_KEY` is independently generated and contains at least 32 characters.
+  - [ ] `RELAY_LEGACY_TENANT_ID` identifies the correct tenant.
+  - [ ] `RELAY_METRICS_API_KEY` is independently generated and contains at least 32 characters.
+  - [ ] Tenant and operator credentials are not reused.
+  - [ ] The operator credential is not exposed to tenant applications.
+  - [ ] Prometheus authenticates using the operator credential.
+  - [ ] `monitoring/secrets/relay_metrics_api_key` is not committed to version control.
+  - [ ] `.env` is not committed to version control.
+  - [ ] MongoDB is not exposed unnecessarily to the public internet.
+  - [ ] Relay is served behind TLS or a properly configured TLS-terminating reverse proxy.
+  - [ ] `RELAY_WEBHOOK_SIGNING_SECRET`, when webhook signing is configured, is stored securely.
+  - [ ] Private webhook destinations remain disabled unless explicitly required and controlled.
+
+  ## 13. Environment variable reference
+
+  | Variable                          | Required | Default       | Description                                                                              |
+  | --------------------------------- | -------- | ------------- | ---------------------------------------------------------------------------------------- |
+  | `APP_ENV`                         | No       | `development` | Application environment: development, test, or production.                               |
+  | `PORT`                            | No       | `8080`        | HTTP server port.                                                                        |
+  | `MONGODB_URI`                     | Yes      | -             | MongoDB connection string.                                                               |
+  | `MONGODB_DATABASE`                | No       | `relay`       | MongoDB database name.                                                                   |
+  | `RELAY_API_KEY`                   | Yes      | -             | Tenant API bearer token. Minimum 32 characters.                                          |
+  | `RELAY_LEGACY_TENANT_ID`          | Yes      | -             | Tenant identifier associated with the legacy API key.                                    |
+  | `RELAY_METRICS_API_KEY`           | Yes      | -             | Independent operator bearer token for `GET /metrics`. Minimum 32 characters.             |
+  | `RELAY_WEBHOOK_URL`               | No       | -             | Optional bootstrap URL for a default endpoint.                                           |
+  | `RELAY_WEBHOOK_URL_ALLOW_PRIVATE` | No       | `false`       | Allows private, loopback, or link-local webhook destinations when explicitly enabled.    |
+  | `RELAY_WEBHOOK_SIGNING_SECRET`    | No       | -             | HMAC-SHA256 signing secret for outbound webhooks. Minimum 32 characters when configured. |
+  | `RELAY_WORKER_POLL_SECONDS`       | No       | `2`           | Worker polling interval in seconds. Valid range: 1-60.                                   |
+  | `RELAY_WORKER_CONCURRENCY`        | No       | `4`           | Number of parallel delivery workers. Valid range: 1-32.                                  |
+  | `RELAY_MAX_DELIVERY_ATTEMPTS`     | No       | `8`           | Maximum delivery attempts per event. Valid range: 1-20.                                  |

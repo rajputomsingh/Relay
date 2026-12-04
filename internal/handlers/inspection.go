@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -40,13 +39,10 @@ type mongoInspectionStore struct {
 	deliveries *mongo.Collection
 }
 
-// TODO(#173): remove the apiKey field once ChainResolver is wired.
-// Keeps legacy RELAY_API_KEY as the single source of truth until
-// Mongo auth lands. Removing this before #173 wires ChainResolver
-// would break dual-auth consistency.
+// InspectionHandler exposes tenant-scoped event and delivery inspection.
+// Authentication and tenant resolution are handled by auth.Middleware.
 type InspectionHandler struct {
-	store  inspectionStore
-	apiKey string
+	store inspectionStore
 }
 
 type eventInspectionRecord struct {
@@ -141,7 +137,6 @@ func NewInspectionHandler(
 	eventsCollection *mongo.Collection,
 	attemptsCollection *mongo.Collection,
 	deliveriesCollection *mongo.Collection,
-	apiKey string,
 ) *InspectionHandler {
 	return &InspectionHandler{
 		store: &mongoInspectionStore{
@@ -149,7 +144,6 @@ func NewInspectionHandler(
 			attempts:   attemptsCollection,
 			deliveries: deliveriesCollection,
 		},
-		apiKey: apiKey,
 	}
 }
 
@@ -157,25 +151,6 @@ func (h *InspectionHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/events/{id}", h.getEvent)
 	mux.HandleFunc("GET /v1/events/{id}/attempts", h.getAttempts)
 	mux.HandleFunc("GET /v1/events/{id}/deliveries", h.getDeliveries)
-}
-
-func (h *InspectionHandler) authorized(w http.ResponseWriter, r *http.Request) bool {
-	const prefix = "Bearer "
-
-	header := r.Header.Get("Authorization")
-	if !strings.HasPrefix(header, prefix) ||
-		h.apiKey == "" ||
-		subtle.ConstantTimeCompare(
-			[]byte(strings.TrimPrefix(header, prefix)),
-			[]byte(h.apiKey),
-		) != 1 {
-		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
-			"error": "unauthorized",
-		})
-		return false
-	}
-
-	return true
 }
 
 // inspectionTenantID retrieves the tenant identity injected by trusted
@@ -208,10 +183,6 @@ func parseEventID(r *http.Request) (bson.ObjectID, error) {
 // @Failure      503  {object}  map[string]string
 // @Router       /v1/events/{id} [get]
 func (h *InspectionHandler) getEvent(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(w, r) {
-		return
-	}
-
 	tenantID, ok := inspectionTenantID(r)
 	if !ok {
 		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
@@ -280,10 +251,6 @@ func (h *InspectionHandler) getEvent(w http.ResponseWriter, r *http.Request) {
 // @Failure      503  {object}  map[string]string
 // @Router       /v1/events/{id}/attempts [get]
 func (h *InspectionHandler) getAttempts(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(w, r) {
-		return
-	}
-
 	tenantID, ok := inspectionTenantID(r)
 	if !ok {
 		writeEventJSON(w, http.StatusUnauthorized, map[string]any{
@@ -403,10 +370,6 @@ func (h *InspectionHandler) getAttempts(w http.ResponseWriter, r *http.Request) 
 // @Failure      503  {object}  map[string]string
 // @Router       /v1/events/{id}/deliveries [get]
 func (h *InspectionHandler) getDeliveries(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(w, r) {
-		return
-	}
-
 	tenantID, ok := inspectionTenantID(r)
 	if !ok {
 		writeEventJSON(w, http.StatusUnauthorized, map[string]any{

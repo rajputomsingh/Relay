@@ -73,7 +73,7 @@ func insertEventListFixture(
 func TestEventListIntegrationFiltersByDeliveryStatus(t *testing.T) {
 	db, _ := newMongoInspectionIntegration(t)
 	collection := db.Collection("events")
-	handler := NewEventsListHandler(collection, testAPIKey)
+	handler := NewEventsListHandler(collection)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 
 	insertEventListFixture(t, collection, bson.NewObjectID(), "failed", now)
@@ -104,7 +104,7 @@ func TestEventListIntegrationFiltersByDeliveryStatus(t *testing.T) {
 func TestEventListIntegrationCursorPagination(t *testing.T) {
 	db, _ := newMongoInspectionIntegration(t)
 	collection := db.Collection("events")
-	handler := NewEventsListHandler(collection, testAPIKey)
+	handler := NewEventsListHandler(collection)
 	base := time.Now().UTC().Truncate(time.Millisecond)
 
 	for i := 0; i < 5; i++ {

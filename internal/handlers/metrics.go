@@ -2,12 +2,10 @@ package handlers
 
 import (
 	"context"
-	"crypto/subtle"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -75,14 +73,13 @@ type mongoMetricsStore struct {
 	deliveries *mongo.Collection
 }
 
-// TODO(#173): remove the apiKey field once ChainResolver is wired.
-// Keeps legacy RELAY_API_KEY as the single source of truth until
-// Mongo auth lands. Removing this before #173 wires ChainResolver
-// would break dual-auth consistency.
+// MetricsHandler exposes aggregate operational metrics.
+// Authentication is intentionally handled outside the handler.
+// The server must protect this route with OperatorMiddleware using
+// the dedicated RELAY_METRICS_API_KEY credential.
 type MetricsHandler struct {
 	store  metricsStore
 	health workerHealth
-	apiKey string
 }
 
 type durationAggregation struct {
@@ -105,7 +102,6 @@ func NewMetricsHandler(
 	eventsCollection *mongo.Collection,
 	attemptsCollection *mongo.Collection,
 	deliveriesCollection *mongo.Collection,
-	apiKey string,
 ) *MetricsHandler {
 	return &MetricsHandler{
 		store: &mongoMetricsStore{
@@ -113,7 +109,6 @@ func NewMetricsHandler(
 			attempts:   attemptsCollection,
 			deliveries: deliveriesCollection,
 		},
-		apiKey: apiKey,
 	}
 }
 
@@ -133,7 +128,7 @@ func (h *MetricsHandler) Register(mux *http.ServeMux) {
 // @Description  Exposes Prometheus metrics in text exposition format.
 // @Tags         metrics
 // @Produce      text/plain
-// @Security     ApiKeyAuth
+// @Security     OperatorApiKeyAuth
 // @Success      200  {string}  string  "Prometheus metrics in text format"
 // @Failure      401  {string}  string  "Unauthorized"
 // @Failure      503  {string}  string  "Service Unavailable"
@@ -141,11 +136,6 @@ func (h *MetricsHandler) Register(mux *http.ServeMux) {
 func (h *MetricsHandler) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	if !h.authorized(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
@@ -171,29 +161,6 @@ func (h *MetricsHandler) serve(w http.ResponseWriter, r *http.Request) {
 
 	writeMetrics(w, snapshot)
 	writeWorkerMetrics(w, h.health)
-}
-
-func (h *MetricsHandler) authorized(r *http.Request) bool {
-	if h.apiKey == "" {
-		return false
-	}
-
-	const bearerPrefix = "Bearer "
-
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, bearerPrefix) {
-		return false
-	}
-
-	providedKey := strings.TrimPrefix(auth, bearerPrefix)
-	if providedKey == "" {
-		return false
-	}
-
-	return subtle.ConstantTimeCompare(
-		[]byte(providedKey),
-		[]byte(h.apiKey),
-	) == 1
 }
 
 func (s *mongoMetricsStore) Snapshot(

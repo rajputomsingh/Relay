@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   mongo:
     image: mongo:7.0
@@ -27,6 +25,8 @@ services:
       - MONGODB_URI=mongodb://mongo:27017
       - MONGODB_DATABASE=relay
       - RELAY_API_KEY=${RELAY_API_KEY:?Set RELAY_API_KEY in .env}
+      - RELAY_LEGACY_TENANT_ID=${RELAY_LEGACY_TENANT_ID:?Set RELAY_LEGACY_TENANT_ID in .env}
+      - RELAY_METRICS_API_KEY=${RELAY_METRICS_API_KEY:?Set RELAY_METRICS_API_KEY in .env}
       - RELAY_WORKER_POLL_SECONDS=2
       - RELAY_MAX_DELIVERY_ATTEMPTS=8
       - RELAY_WORKER_CONCURRENCY=4

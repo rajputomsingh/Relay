@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/rajputomsingh/relay/internal/auth"
 )
 
 type fakeMetricsStore struct {
@@ -22,31 +24,29 @@ func (s *fakeMetricsStore) Snapshot(
 	return s.snapshot, s.err
 }
 
-func newTestMetricsHandler(
-	store metricsStore,
-	apiKey string,
-) *MetricsHandler {
-	return &MetricsHandler{
-		store:  store,
-		apiKey: apiKey,
-	}
+func newTestMetricsHandler(store metricsStore) *MetricsHandler {
+	return &MetricsHandler{store: store}
 }
 
+// performMetricsRequest sends requests through the real authentication
+// middleware and metrics route.
 func performMetricsRequest(
 	handler *MetricsHandler,
 	method string,
 	apiKey string,
 ) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
-	req.Method = method
+	mux := http.NewServeMux()
+	handler.Register(mux)
 
+	protected := auth.OperatorMiddleware("correct-key")(mux)
+
+	req := httptest.NewRequest(method, "/metrics", nil)
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
 	recorder := httptest.NewRecorder()
-	handler.Register(http.NewServeMux())
-	handler.serve(recorder, req)
+	protected.ServeHTTP(recorder, req)
 
 	return recorder
 }
@@ -57,20 +57,20 @@ func TestMetricsHandlerRejectsUnauthorizedRequests(t *testing.T) {
 		apiKey string
 	}{
 		{
-			name:   "missing token",
+			name:   "missing API key",
 			apiKey: "",
 		},
 		{
-			name:   "invalid token",
+			name:   "invalid API key",
 			apiKey: "wrong-key",
 		},
 	}
 
-	store := &fakeMetricsStore{}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := newTestMetricsHandler(store, "correct-key")
+			store := &fakeMetricsStore{}
+			handler := newTestMetricsHandler(store)
+
 			recorder := performMetricsRequest(
 				handler,
 				http.MethodGet,
@@ -86,38 +86,15 @@ func TestMetricsHandlerRejectsUnauthorizedRequests(t *testing.T) {
 			}
 
 			if store.called {
-				t.Fatal("store was called for an unauthorized request")
+				t.Fatal("metrics store was called for an unauthorized request")
 			}
 		})
 	}
 }
 
-func TestMetricsHandlerRejectsEmptyConfiguredAPIKey(t *testing.T) {
-	store := &fakeMetricsStore{}
-	handler := newTestMetricsHandler(store, "")
-
-	recorder := performMetricsRequest(
-		handler,
-		http.MethodGet,
-		"some-key",
-	)
-
-	if recorder.Code != http.StatusUnauthorized {
-		t.Fatalf(
-			"status = %d, want %d",
-			recorder.Code,
-			http.StatusUnauthorized,
-		)
-	}
-
-	if store.called {
-		t.Fatal("store was called when no API key is configured")
-	}
-}
-
 func TestMetricsHandlerRejectsNonGETRequests(t *testing.T) {
 	store := &fakeMetricsStore{}
-	handler := newTestMetricsHandler(store, "correct-key")
+	handler := newTestMetricsHandler(store)
 
 	recorder := performMetricsRequest(
 		handler,
@@ -162,7 +139,7 @@ func TestMetricsHandlerWritesPrometheusMetrics(t *testing.T) {
 		},
 	}
 
-	handler := newTestMetricsHandler(store, "correct-key")
+	handler := newTestMetricsHandler(store)
 	recorder := performMetricsRequest(
 		handler,
 		http.MethodGet,
@@ -227,7 +204,7 @@ func TestMetricsHandlerReturnsUnavailableOnStoreError(t *testing.T) {
 		err: errors.New("sensitive database connection details"),
 	}
 
-	handler := newTestMetricsHandler(store, "correct-key")
+	handler := newTestMetricsHandler(store)
 	recorder := performMetricsRequest(
 		handler,
 		http.MethodGet,

@@ -58,3 +58,25 @@ func TestChainResolver_AllFail(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestChainResolver_PreservesMongoStoreFailure(t *testing.T) {
+	resolver := auth.ChainResolver{
+		auth.LegacyResolver{
+			Key:    "legacy-key",
+			Tenant: "legacy",
+		},
+		auth.MongoResolver{},
+	}
+
+	_, err := resolver.Resolve(
+		context.Background(),
+		"mongo-issued-key",
+	)
+
+	if !errors.Is(err, auth.ErrAPIKeyStoreUnavailable) {
+		t.Fatalf(
+			"want ErrAPIKeyStoreUnavailable, got %v",
+			err,
+		)
+	}
+}

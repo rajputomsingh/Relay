@@ -44,7 +44,7 @@
             "get": {
                 "security": [
                     {
-                        "ApiKeyAuth": []
+                        "OperatorApiKeyAuth": []
                     }
                 ],
                 "description": "Exposes Prometheus metrics in text exposition format.",
@@ -1400,6 +1400,11 @@
             "type": "apiKey",
             "name": "Authorization",
             "in": "header"
-        }
+        },
+    "OperatorApiKeyAuth": {
+      "type": "apiKey",
+      "name": "Authorization",
+      "in": "header"
+    }
     }
 }

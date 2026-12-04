@@ -6,6 +6,6 @@ scrape_configs:
     scheme: http
     authorization:
       type: Bearer
-      credentials_file: /etc/prometheus/secrets/relay_api_key
+      credentials_file: /etc/prometheus/secrets/relay_metrics_api_key
     static_configs:
       - targets: ["host.docker.internal:8080"]

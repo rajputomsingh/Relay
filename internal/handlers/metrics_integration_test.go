@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"github.com/rajputomsingh/relay/internal/auth"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -70,7 +71,6 @@ func newMongoMetricsIntegration(
 		db.Collection("events"),
 		db.Collection("delivery_attempts"),
 		db.Collection("deliveries"),
-		"metrics-integration-test-key",
 	)
 
 	return db, handler
@@ -84,7 +84,9 @@ func serveMetricsIntegrationRequest(
 
 	mux := http.NewServeMux()
 	handler.Register(mux)
-
+	protected := auth.OperatorMiddleware(
+		"metrics-integration-test-key",
+	)(mux)
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	req.Header.Set(
 		"Authorization",
@@ -92,7 +94,7 @@ func serveMetricsIntegrationRequest(
 	)
 
 	recorder := httptest.NewRecorder()
-	mux.ServeHTTP(recorder, req)
+	protected.ServeHTTP(recorder, req)
 
 	return recorder
 }

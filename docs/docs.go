@@ -50,7 +50,7 @@ const docTemplate = `{
             "get": {
                 "security": [
                     {
-                        "ApiKeyAuth": []
+                        "OperatorApiKeyAuth": []
                     }
                 ],
                 "description": "Exposes Prometheus metrics in text exposition format.",
@@ -1403,6 +1403,11 @@ const docTemplate = `{
     },
     "securityDefinitions": {
         "ApiKeyAuth": {
+            "type": "apiKey",
+            "name": "Authorization",
+            "in": "header"
+        },
+        "OperatorApiKeyAuth": {
             "type": "apiKey",
             "name": "Authorization",
             "in": "header"

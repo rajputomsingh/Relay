@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rajputomsingh/relay/internal/auth"
 	"github.com/rajputomsingh/relay/internal/delivery"
 	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -73,7 +74,6 @@ func newMongoInspectionIntegration(t *testing.T) (*mongo.Database, *InspectionHa
 		db.Collection("events"),
 		db.Collection("delivery_attempts"),
 		db.Collection("deliveries"),
-		testAPIKey,
 	)
 
 	return db, handler
@@ -96,14 +96,18 @@ func serveInspectionIntegrationRequest(
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	// Simulate the trusted tenant context normally injected by auth middleware.
-	req = req.WithContext(tenant.WithTenant(
-		req.Context(),
-		tenant.TenantID(inspectionIntegrationTenantID),
-	))
+	// Exercise the same authentication boundary used by production.
+	// The resolver injects tenant identity only after validating the key.
+	authenticatedHandler := auth.Middleware(
+		auth.LegacyResolver{
+			Key:    testAPIKey,
+			Tenant: tenant.TenantID(inspectionIntegrationTenantID),
+		},
+		nil,
+	)(mux)
 
 	recorder := httptest.NewRecorder()
-	mux.ServeHTTP(recorder, req)
+	authenticatedHandler.ServeHTTP(recorder, req)
 
 	return recorder
 }
@@ -409,7 +413,6 @@ func TestInspectionIntegrationAttemptsDoNotLeakInternalErrors(t *testing.T) {
 		db.Collection("events"),
 		failureDB.Collection("delivery_attempts"),
 		failureDB.Collection("deliveries"),
-		testAPIKey,
 	)
 
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)

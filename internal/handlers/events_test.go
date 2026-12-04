@@ -1,17 +1,26 @@
 package handlers
 
 import (
-	"github.com/rajputomsingh/relay/internal/tenant"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/rajputomsingh/relay/internal/auth"
+	"github.com/rajputomsingh/relay/internal/tenant"
 )
 
 func newEventTestServer() http.Handler {
 	mux := http.NewServeMux()
-	NewEventsHandler(nil, nil, testAPIKey, nil, nil).Register(mux)
-	return mux
+	NewEventsHandler(nil, nil, nil, nil).Register(mux)
+
+	return auth.Middleware(
+		auth.LegacyResolver{
+			Key:    testAPIKey,
+			Tenant: tenant.TenantID(eventListTestTenantID),
+		},
+		nil,
+	)(mux)
 }
 
 func TestCreateEventRejectsInvalidRequests(t *testing.T) {
@@ -182,20 +191,17 @@ func TestReplayEventRejectsInvalidRequests(t *testing.T) {
 			wantStatus: http.StatusMethodNotAllowed,
 		},
 		{
-			// Auth is enforced by middleware upstream. With no deliveries
-			// collection wired, the handler returns 503 before any state
-			// check, so a missing Authorization header is not visible here.
-			name:       "rejects missing API key (middleware handles auth; 503 from missing deliveries)",
+			// These replay cases exercise handler behavior after the upstream
+			// authentication boundary. With no deliveries collection wired,
+			// the handler returns 503 before replay state can be evaluated.
+			name:       "missing API key is handled upstream; deliveries unavailable",
 			method:     http.MethodPost,
 			path:       "/v1/events/507f1f77bcf86cd799439011/replay",
 			enabled:    true,
 			wantStatus: http.StatusServiceUnavailable,
 		},
 		{
-			// Auth is enforced by middleware upstream. With no deliveries
-			// collection wired, the handler returns 503 before any state
-			// check, so an incorrect API key is not visible here.
-			name:       "rejects incorrect API key (middleware handles auth; 503 from missing deliveries)",
+			name:       "incorrect API key is handled upstream; deliveries unavailable",
 			method:     http.MethodPost,
 			apiKey:     "incorrect-key",
 			path:       "/v1/events/507f1f77bcf86cd799439011/replay",
@@ -222,7 +228,7 @@ func TestReplayEventRejectsInvalidRequests(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mux := http.NewServeMux()
-			NewEventsHandler(nil, nil, testAPIKey, nil, nil).Register(mux)
+			NewEventsHandler(nil, nil, nil, nil).Register(mux)
 			req := httptest.NewRequest(tt.method, tt.path, nil)
 			if tt.apiKey != "" {
 				req.Header.Set("Authorization", "Bearer "+tt.apiKey)
