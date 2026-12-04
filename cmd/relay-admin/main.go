@@ -30,6 +30,9 @@ func newRootCommand(factory apiKeyStoreFactory, now func() time.Time) *cobra.Com
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(newKeysCommand(factory, now))
+	root.AddCommand(
+		newKeysCommand(factory, now),
+		newMigrateTenantCommand(mongoMigrationDatabaseFactory),
+	)
 	return root
 }
