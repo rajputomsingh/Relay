@@ -432,6 +432,36 @@ func TestWorkerIntegrationTemporaryFailureSchedulesRetry(t *testing.T) {
 	}
 }
 
+func TestWorkerIntegrationRetryAfterSchedulesHeaderDelay(t *testing.T) {
+	db := newWorkerIntegrationDB(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "20")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	eventID := insertWorkerIntegrationEvent(t, db.events)
+	endpointID := insertWorkerIntegrationEndpoint(t, db.endpoints, server.URL, "", 3)
+	deliveryID := insertWorkerIntegrationDelivery(t, db.deliveries, eventID, endpointID, 3)
+
+	worker := newIntegrationWorker(db, time.Second)
+	if err := worker.processOne(context.Background()); err != nil {
+		t.Fatalf("process delivery: %v", err)
+	}
+
+	state := readWorkerDeliveryState(t, db.deliveries, deliveryID)
+	if state.Status != StatusPending {
+		t.Fatalf("status = %q; want pending", state.Status)
+	}
+	if state.NextAttemptAt == nil {
+		t.Fatal("expected next_attempt_at to be set")
+	}
+	if scheduledDelay := state.NextAttemptAt.Sub(state.UpdatedAt); scheduledDelay != 20*time.Second {
+		t.Errorf("retry scheduled after %v; want the 20-second Retry-After", scheduledDelay)
+	}
+}
+
 func TestWorkerIntegrationFailsAfterMaximumAttempts(t *testing.T) {
 	db := newWorkerIntegrationDB(t)
 

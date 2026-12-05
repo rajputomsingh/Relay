@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -503,7 +504,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		attemptErr = err
-		return w.recordFailure(ctx, delivery, err.Error())
+		return w.recordFailure(ctx, delivery, err.Error(), nil)
 	}
 
 	requestCtx, cancel := context.WithTimeout(ctx, w.config.RequestTimeout)
@@ -512,7 +513,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint.URL, bytes.NewReader(body))
 	if err != nil {
 		attemptErr = err
-		return w.recordFailure(ctx, delivery, err.Error())
+		return w.recordFailure(ctx, delivery, err.Error(), nil)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -524,7 +525,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 		signer, err := security.NewSigner(endpoint.SigningSecret)
 		if err != nil {
 			attemptErr = err
-			return w.recordFailure(ctx, delivery, err.Error())
+			return w.recordFailure(ctx, delivery, err.Error(), nil)
 		}
 		ts := security.TimestampNow()
 		signature := signer.SignBody(ts, body)
@@ -540,7 +541,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 	if err != nil {
 		attemptErr = err
 		deliveryAttempts.WithLabelValues(delivery.EndpointID.Hex(), "error").Inc()
-		return w.recordFailure(ctx, delivery, err.Error())
+		return w.recordFailure(ctx, delivery, err.Error(), nil)
 	}
 	defer func() {
 		// The response body is discarded; cleanup must not retry an already delivered webhook.
@@ -558,7 +559,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		attemptErr = fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
-		return w.recordFailure(ctx, delivery, attemptErr.Error())
+		return w.recordFailure(ctx, delivery, attemptErr.Error(), resp.Header.Values("Retry-After"))
 	}
 
 	outcome = "delivered"
@@ -614,7 +615,7 @@ func (w *Worker) recordSuccess(ctx context.Context, delivery Delivery) error {
 	return nil
 }
 
-func (w *Worker) recordFailure(ctx context.Context, delivery Delivery, message string) error {
+func (w *Worker) recordFailure(ctx context.Context, delivery Delivery, message string, retryAfterValues []string) error {
 	now := time.Now().UTC()
 
 	nextAttempt := delivery.Attempts + 1
@@ -637,7 +638,11 @@ func (w *Worker) recordFailure(ctx context.Context, delivery Delivery, message s
 		unset["next_attempt_at"] = ""
 	} else {
 		set["status"] = StatusPending
-		set["next_attempt_at"] = now.Add(w.retryDelay(nextAttempt))
+		delay := w.retryDelay(nextAttempt)
+		if requestedDelay, ok := parseRetryAfterValues(retryAfterValues, now); ok {
+			delay = requestedDelay
+		}
+		set["next_attempt_at"] = now.Add(delay)
 	}
 
 	result, err := w.deliveries.UpdateOne(
@@ -702,4 +707,46 @@ func (w *Worker) retryDelay(attempt int) time.Duration {
 
 	jitter := time.Duration(rand.Int63n(int64(delay/4) + 1))
 	return delay + jitter
+}
+
+const maxRetryAfterDelay = 5 * time.Minute
+
+func parseRetryAfterValues(values []string, now time.Time) (time.Duration, bool) {
+	if len(values) != 1 {
+		return 0, false
+	}
+	return parseRetryAfter(values[0], now)
+}
+
+func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+
+	secondsValue := true
+	for _, char := range value {
+		if char < '0' || char > '9' {
+			secondsValue = false
+			break
+		}
+	}
+	if secondsValue {
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64(maxRetryAfterDelay/time.Second) {
+			return maxRetryAfterDelay, true
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+
+	when, err := http.ParseTime(value)
+	if err != nil || !when.After(now) {
+		return 0, false
+	}
+
+	delay := when.Sub(now)
+	if delay > maxRetryAfterDelay {
+		delay = maxRetryAfterDelay
+	}
+	return delay, true
 }
