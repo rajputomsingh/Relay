@@ -461,6 +461,21 @@ func TestLoadAcceptsMetricsOperatorKey(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsMetricsKeyMatchingTenantKey(t *testing.T) {
+	setValidEnvironment(t)
+	const sharedKey = "shared-operator-and-tenant-key-0123456789"
+	t.Setenv("RELAY_API_KEY", sharedKey)
+	t.Setenv("RELAY_METRICS_API_KEY", sharedKey)
+
+	_, err := Load()
+	if err == nil {
+		t.Fatal("Load() accepted the tenant key as the metrics operator key")
+	}
+	if !strings.Contains(err.Error(), "RELAY_METRICS_API_KEY must differ from RELAY_API_KEY") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestLoadRejectsMissingMetricsOperatorKey(t *testing.T) {
 	setValidEnvironment(t)
 	t.Setenv("RELAY_METRICS_API_KEY", "")
