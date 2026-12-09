@@ -2,14 +2,19 @@
 package endpoints
 
 import (
+	"context"
 	"errors"
-	"net"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/rajputomsingh/relay/internal/security"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+// ErrInvalidEndpoint indicates an endpoint failed field or URL validation.
+var ErrInvalidEndpoint = errors.New("invalid endpoint")
 
 // EventFilter selects which events an endpoint receives.
 // An empty slice means "match all".
@@ -69,12 +74,10 @@ type Endpoint struct {
 // Validate checks the endpoint's fields before persisting.
 // It does not check uniqueness; that is enforced by the database.
 //
-// SSRF defense: literal private, loopback, and link-local IP addresses are
-// rejected. Hostname resolution is intentionally NOT performed here — that
-// would block internal DNS setups where the operator has deliberately
-// deployed Relay to deliver to internal services. Operators who need to
-// target private IPs can use the config-level RELAY_WEBHOOK_URL_ALLOW_PRIVATE
-// flag with a URL that goes through a resolver.
+// SSRF defense: literal private, loopback, link-local, unspecified, multicast,
+// and reserved IP addresses, internal hostnames, and DNS resolutions that
+// point to any blocked address are rejected. Delivery workers also enforce the
+// same IP policy at TCP dial time via net.Dialer.Control.
 func (e *Endpoint) Validate() error {
 	e.Name = strings.TrimSpace(e.Name)
 	e.URL = strings.TrimSpace(e.URL)
@@ -95,7 +98,38 @@ func (e *Endpoint) Validate() error {
 		)
 	}
 
-	u, err := url.ParseRequestURI(e.URL)
+	if err := ValidateURL(e.URL); err != nil {
+		return err
+	}
+
+	if e.SigningSecret != "" && len(e.SigningSecret) < 32 {
+		return errors.New(
+			"signing secret must contain at least 32 characters",
+		)
+	}
+
+	return nil
+}
+
+// ValidateURL verifies that rawURL is an absolute HTTP(S) URL without userinfo
+// and passes SSRF destination checks using the default DNS resolver.
+func ValidateURL(rawURL string) error {
+	return ValidateURLWithResolver(context.Background(), rawURL, nil)
+}
+
+// ValidateURLWithResolver verifies rawURL against SSRF rules using resolver
+// for DNS lookups.
+func ValidateURLWithResolver(
+	ctx context.Context,
+	rawURL string,
+	resolver security.Resolver,
+) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("endpoint URL is required")
+	}
+
+	u, err := url.ParseRequestURI(trimmed)
 	if err != nil || u.Hostname() == "" ||
 		(u.Scheme != "https" && u.Scheme != "http") ||
 		u.User != nil {
@@ -104,17 +138,13 @@ func (e *Endpoint) Validate() error {
 		)
 	}
 
-	if ip := net.ParseIP(u.Hostname()); ip != nil {
-		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-			return errors.New(
-				"endpoint URL must not target a private, loopback, or link-local address",
-			)
-		}
-	}
-
-	if e.SigningSecret != "" && len(e.SigningSecret) < 32 {
+	if err := security.ValidateDestinationURL(
+		ctx,
+		u,
+		security.DestinationOptions{Resolver: resolver},
+	); err != nil {
 		return errors.New(
-			"signing secret must contain at least 32 characters",
+			"endpoint URL must not target a private, loopback, or link-local address",
 		)
 	}
 
@@ -188,5 +218,8 @@ func (u Update) Apply(e *Endpoint) error {
 			e.DisabledAt = nil
 		}
 	}
-	return e.Validate()
+	if err := e.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidEndpoint, err)
+	}
+	return nil
 }

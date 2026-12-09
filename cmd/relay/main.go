@@ -275,11 +275,12 @@ func main() {
 // the delivery worker.
 func workerDeliveryConfig(cfg config.Config) delivery.Config {
 	return delivery.Config{
-		Logger:         slog.Default(),
-		Concurrency:    cfg.WorkerConcurrency,
-		RequestTimeout: 10 * time.Second,
-		PollInterval:   time.Duration(cfg.WorkerPollSeconds) * time.Second,
-		LeaseDuration:  30 * time.Second,
+		Logger:                  slog.Default(),
+		Concurrency:             cfg.WorkerConcurrency,
+		RequestTimeout:          10 * time.Second,
+		PollInterval:            time.Duration(cfg.WorkerPollSeconds) * time.Second,
+		LeaseDuration:           30 * time.Second,
+		AllowPrivateWebhookURLs: cfg.AllowPrivateWebhookURLs,
 	}
 }
 

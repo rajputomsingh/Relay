@@ -299,10 +299,11 @@ func newIntegrationWorker(
 		db.attempts,
 		newTestAggregator(db),
 		Config{
-			PollInterval:   pollInterval,
-			RequestTimeout: 3 * time.Second,
-			LeaseDuration:  30 * time.Second,
-			Concurrency:    1,
+			PollInterval:            pollInterval,
+			RequestTimeout:          3 * time.Second,
+			LeaseDuration:           30 * time.Second,
+			Concurrency:             1,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 }
@@ -1177,10 +1178,11 @@ func TestWorkerIntegrationConcurrencyIsBounded(t *testing.T) {
 		db.attempts,
 		newTestAggregator(db),
 		Config{
-			PollInterval:   10 * time.Millisecond,
-			RequestTimeout: 5 * time.Second,
-			LeaseDuration:  30 * time.Second,
-			Concurrency:    workers,
+			PollInterval:            10 * time.Millisecond,
+			RequestTimeout:          5 * time.Second,
+			LeaseDuration:           30 * time.Second,
+			Concurrency:             workers,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 
@@ -1251,10 +1253,11 @@ func TestWorkerIntegrationInFlightTracksProcessing(t *testing.T) {
 		db.attempts,
 		newTestAggregator(db),
 		Config{
-			PollInterval:   50 * time.Millisecond,
-			RequestTimeout: 5 * time.Second,
-			LeaseDuration:  30 * time.Second,
-			Concurrency:    1,
+			PollInterval:            50 * time.Millisecond,
+			RequestTimeout:          5 * time.Second,
+			LeaseDuration:           30 * time.Second,
+			Concurrency:             1,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 
@@ -1413,10 +1416,11 @@ func TestWorkerIntegrationRateLimitEnforced(t *testing.T) {
 		db.attempts,
 		newTestAggregator(db),
 		Config{
-			PollInterval:   50 * time.Millisecond,
-			RequestTimeout: 3 * time.Second,
-			LeaseDuration:  30 * time.Second,
-			Concurrency:    concurrency,
+			PollInterval:            50 * time.Millisecond,
+			RequestTimeout:          3 * time.Second,
+			LeaseDuration:           30 * time.Second,
+			Concurrency:             concurrency,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 
@@ -1496,10 +1500,11 @@ func TestWorkerIntegrationRateLimitIndependentEndpoints(t *testing.T) {
 		db.attempts,
 		newTestAggregator(db),
 		Config{
-			PollInterval:   50 * time.Millisecond,
-			RequestTimeout: 3 * time.Second,
-			LeaseDuration:  30 * time.Second,
-			Concurrency:    concurrency,
+			PollInterval:            50 * time.Millisecond,
+			RequestTimeout:          3 * time.Second,
+			LeaseDuration:           30 * time.Second,
+			Concurrency:             concurrency,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 
@@ -1579,10 +1584,11 @@ func TestWorkerIntegrationRateLimitIndependentEndpointsSingleWorker(t *testing.T
 		db.attempts,
 		newTestAggregator(db),
 		Config{
-			PollInterval:   50 * time.Millisecond,
-			RequestTimeout: 3 * time.Second,
-			LeaseDuration:  30 * time.Second,
-			Concurrency:    1,
+			PollInterval:            50 * time.Millisecond,
+			RequestTimeout:          3 * time.Second,
+			LeaseDuration:           30 * time.Second,
+			Concurrency:             1,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 
@@ -1611,4 +1617,51 @@ func TestWorkerIntegrationRateLimitIndependentEndpointsSingleWorker(t *testing.T
 
 	cancel()
 	<-done
+}
+
+func TestWorkerIntegrationSSRFBlockedOnClaim(t *testing.T) {
+	db := newWorkerIntegrationDB(t)
+
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	eventID := insertWorkerIntegrationEvent(t, db.events)
+	endpointID := insertWorkerIntegrationEndpoint(t, db.endpoints, server.URL, "", 3)
+	deliveryID := insertWorkerIntegrationDelivery(t, db.deliveries, eventID, endpointID, 3)
+
+	// SSRF protection is enabled by default (AllowPrivateWebhookURLs: false).
+	worker := NewWorker(
+		db.events,
+		db.endpoints,
+		db.deliveries,
+		db.attempts,
+		newTestAggregator(db),
+		Config{
+			PollInterval:   50 * time.Millisecond,
+			RequestTimeout: 3 * time.Second,
+			LeaseDuration:  30 * time.Second,
+			Concurrency:    1,
+		},
+	)
+
+	err := worker.processOne(context.Background())
+	if !errors.Is(err, mongo.ErrNoDocuments) {
+		t.Fatalf("processOne() error = %v, want mongo.ErrNoDocuments after claim-time SSRF terminal failure", err)
+	}
+
+	if hits.Load() != 0 {
+		t.Fatalf("loopback server received %d requests, want 0", hits.Load())
+	}
+
+	state := readWorkerDeliveryState(t, db.deliveries, deliveryID)
+	if state.Status != StatusFailed {
+		t.Fatalf("delivery status = %q, want %q", state.Status, StatusFailed)
+	}
+	if state.Attempts != 0 {
+		t.Fatalf("delivery attempts = %d, want 0", state.Attempts)
+	}
 }
