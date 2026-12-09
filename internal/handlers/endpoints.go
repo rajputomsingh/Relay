@@ -193,6 +193,15 @@ func (h *EndpointsHandler) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.URL != nil {
+		if err := endpoints.ValidateURL(*req.URL); err != nil {
+			writeEventJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid endpoint: " + err.Error(),
+			})
+			return
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), endpointsTimeout)
 	defer cancel()
 	updated, err := h.store.Update(ctx, string(tid), id, endpoints.Update{
@@ -302,6 +311,10 @@ func eventFilterPtr(f endpoints.EventFilter) *endpoints.EventFilter {
 
 func writeEndpointStoreError(w http.ResponseWriter, err error, op string) {
 	switch {
+	case errors.Is(err, endpoints.ErrInvalidEndpoint):
+		writeEventJSON(w, http.StatusBadRequest, map[string]any{
+			"error": err.Error(),
+		})
 	case errors.Is(err, endpoints.ErrNotFound):
 		writeEventJSON(w, http.StatusNotFound, map[string]any{
 			"error": "endpoint not found",
