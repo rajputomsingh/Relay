@@ -1,4 +1,4 @@
-﻿# Production-Readiness Audit
+# Production-Readiness Audit
 
 Status as of commit `<sha>` on `main`.
 
@@ -115,12 +115,15 @@ Legend:
 These are known gaps, not bugs. They are documented so operators can
 plan around them.
 
-### No per-endpoint rate limits
+### Per-endpoint rate limits are per-process
 
-`RELAY_WORKER_CONCURRENCY` bounds total in-flight deliveries but not
-per-endpoint request rate. A fast endpoint receives all available
-capacity while a slow endpoint receives proportionally less. A future
-milestone adds per-endpoint limits.
+Endpoints support an optional `rate_limit_rps` field enforced by an
+in-memory, per-process token bucket (`internal/delivery/ratelimit.go`).
+Because buckets are not shared across Relay processes, deploying `N`
+Relay replicas behind a load balancer allows an effective outbound rate
+of up to `N × rate_limit_rps` per endpoint. `rate_limit_rps` is a
+per-instance cap rather than a cluster-wide guarantee; divide the
+target rate by the replica count when scaling horizontally.
 
 ### No automatic replay of terminal failures
 
@@ -226,7 +229,9 @@ structured logs, not in metrics.
 2. If a single endpoint is failing, disable it via
    `DELETE /v1/endpoints/{id}` to unblock the queue.
 3. Raise `RELAY_WORKER_CONCURRENCY` if the host can sustain it.
-4. Add another Relay instance behind a load balancer.
+4. Add another Relay instance behind a load balancer (note that
+   per-endpoint `rate_limit_rps` is enforced per process, so `N`
+   instances allow an aggregate rate of up to `N × rate_limit_rps`).
 
 ### Manual replay after recovery
 
