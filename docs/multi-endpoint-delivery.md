@@ -1,4 +1,4 @@
-﻿# Multi-Endpoint Delivery
+# Multi-Endpoint Delivery
 
 Relay delivers each accepted event to every enabled endpoint whose event filter matches. Delivery state, retry policy, attempt history, and signing secrets are managed per endpoint.
 
