@@ -28,7 +28,6 @@ func setValidEnvironment(t *testing.T) {
 		"RELAY_WEBHOOK_URL":            "",
 		"RELAY_WORKER_POLL_SECONDS":    "2",
 		"RELAY_WORKER_CONCURRENCY":     "4",
-		"RELAY_MAX_DELIVERY_ATTEMPTS":  "8",
 		"RELAY_WEBHOOK_SIGNING_SECRET": "",
 		"RELAY_METRICS_API_KEY":        "metrics-operator-key-0123456789abcdef",
 	}
@@ -60,9 +59,6 @@ func TestLoadValidConfiguration(t *testing.T) {
 	}
 	if cfg.WorkerConcurrency != 4 {
 		t.Errorf("WorkerConcurrency = %d, want 4", cfg.WorkerConcurrency)
-	}
-	if cfg.MaxDeliveryAttempts != 8 {
-		t.Errorf("MaxDeliveryAttempts = %d, want 8", cfg.MaxDeliveryAttempts)
 	}
 }
 
@@ -262,24 +258,6 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 			name: "negative concurrency",
 			change: func() {
 				t.Setenv("RELAY_WORKER_CONCURRENCY", "-1")
-			},
-		},
-		{
-			name: "delivery attempts below minimum",
-			change: func() {
-				t.Setenv("RELAY_MAX_DELIVERY_ATTEMPTS", "0")
-			},
-		},
-		{
-			name: "delivery attempts above maximum",
-			change: func() {
-				t.Setenv("RELAY_MAX_DELIVERY_ATTEMPTS", "21")
-			},
-		},
-		{
-			name: "invalid delivery attempts text",
-			change: func() {
-				t.Setenv("RELAY_MAX_DELIVERY_ATTEMPTS", "invalid")
 			},
 		},
 	}

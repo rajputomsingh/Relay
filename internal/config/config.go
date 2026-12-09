@@ -23,7 +23,6 @@ type Config struct {
 	WebhookURL           string
 	WorkerPollSeconds    int
 	WorkerConcurrency    int
-	MaxDeliveryAttempts  int
 	WebhookSigningSecret string
 
 	// AllowPrivateWebhookURLs permits RFC 1918, loopback, and link-local
@@ -167,17 +166,6 @@ func loadWithResolver(resolver security.Resolver) (Config, error) {
 		cfg.WorkerConcurrency > 32 {
 		return Config{}, errors.New(
 			"RELAY_WORKER_CONCURRENCY must be between 1 and 32",
-		)
-	}
-
-	cfg.MaxDeliveryAttempts, err = strconv.Atoi(
-		getEnv("RELAY_MAX_DELIVERY_ATTEMPTS", "8"),
-	)
-	if err != nil ||
-		cfg.MaxDeliveryAttempts < 1 ||
-		cfg.MaxDeliveryAttempts > 20 {
-		return Config{}, errors.New(
-			"RELAY_MAX_DELIVERY_ATTEMPTS must be between 1 and 20",
 		)
 	}
 

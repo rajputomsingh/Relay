@@ -494,4 +494,5 @@
   | `RELAY_WEBHOOK_SIGNING_SECRET`    | No       | -             | HMAC-SHA256 signing secret for outbound webhooks. Minimum 32 characters when configured. |
   | `RELAY_WORKER_POLL_SECONDS`       | No       | `2`           | Worker polling interval in seconds. Valid range: 1-60.                                   |
   | `RELAY_WORKER_CONCURRENCY`        | No       | `4`           | Number of parallel delivery workers. Valid range: 1-32.                                  |
-  | `RELAY_MAX_DELIVERY_ATTEMPTS`     | No       | `8`           | Maximum delivery attempts per event. Valid range: 1-20.                                  |
+
+  Delivery retry limits (`max_attempts`, valid range 1–20) are configured per endpoint via `/v1/endpoints` rather than a global environment variable.
