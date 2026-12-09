@@ -84,6 +84,12 @@ func Load() (Config, error) {
 		)
 	}
 
+	if cfg.RelayMetricsAPIKey == cfg.RelayAPIKey {
+		return Config{}, errors.New(
+			"RELAY_METRICS_API_KEY must differ from RELAY_API_KEY",
+		)
+	}
+
 	if cfg.Environment != "development" &&
 		cfg.Environment != "test" &&
 		cfg.Environment != "production" {
