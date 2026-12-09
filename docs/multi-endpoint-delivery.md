@@ -71,7 +71,7 @@ Every newly recorded attempt must include both `event_id` and `endpoint_id`.
 3. **Delivery creation:** Relay creates one pending delivery per matching endpoint.
 4. **Claim:** A worker atomically claims a due delivery and assigns a lease token.
 5. **Dependency loading:** The worker loads the event and endpoint.
-6. **Rate-limit check:** If the endpoint has an active rate limit and no token is available, the worker releases the claim back to pending without consuming an attempt.
+6. **Rate-limit check:** If the endpoint has an active rate limit and no token is available, the worker releases the claim back to pending with a short `next_attempt_at` deferral without consuming an attempt.
 7. **Webhook request:** Relay sends the event payload to the endpoint.
 8. **Outcome recording:** Relay records the attempt and updates the delivery state.
 9. **Retry or completion:** Failed requests are retried according to the delivery's retry policy until success or exhaustion.
@@ -83,7 +83,7 @@ Every newly recorded attempt must include both `event_id` and `endpoint_id`.
 3. Assign a new lease token and lease expiration.
 4. Load the referenced event and endpoint.
 5. If the event or endpoint is missing, or the endpoint is disabled, terminate the delivery without sending a webhook.
-6. If the endpoint has a rate limit and no token is available, release the claim back to pending and retry on a later poll cycle.
+6. If the endpoint has a rate limit and no token is available, release the claim back to pending with `next_attempt_at` deferred to the next token window and retry on a later poll cycle.
 7. Serialize the event payload and sign it when the endpoint has a configured signing secret.
 8. Send an HTTP POST using the configured request timeout.
 9. Record the attempt with its event ID and endpoint ID.
@@ -131,10 +131,14 @@ bucket:
 - Capacity equals `rate_limit_rps`, allowing a one-second burst.
 - Tokens refill continuously at `rate_limit_rps` per second.
 - When no token is available, the claimed delivery is released back
-  to `pending` without consuming an attempt.
+  to `pending` with `next_attempt_at` deferred until the token refill
+  window (at least 100ms) without consuming an attempt.
+- Currently throttled endpoints are excluded from subsequent claims
+  until a token refills, preventing spin-claims and head-of-line
+  starvation of other endpoints.
 - No `last_error` is written. No attempt record is created.
-- The delivery is picked up on a later poll cycle once capacity is
-  available.
+- The delivery is picked up on a later poll cycle once `next_attempt_at`
+  and token capacity are available.
 
 ### What rate limiting does not do
 
