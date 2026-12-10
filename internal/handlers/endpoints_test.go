@@ -28,6 +28,10 @@ type fakeEndpointsStore struct {
 	updated   endpoints.Endpoint
 	disabled  endpoints.Endpoint
 
+	// allowPrivate mirrors the configured endpoint URL policy so tests can
+	// exercise stores that accept private destinations.
+	allowPrivate bool
+
 	// lastUpdate captures the most recent Update payload so tests can
 	// assert on pointer fields (e.g. that Enabled arrived non-nil).
 	lastUpdate endpoints.Update
@@ -41,7 +45,9 @@ func (f *fakeEndpointsStore) Create(_ context.Context, ep endpoints.Endpoint) (e
 	}
 	// Mirror the real store: reject invalid endpoints so handler behavior
 	// does not depend on which store implementation is wired in.
-	if err := ep.Validate(); err != nil {
+	if err := ep.ValidateWithOptions(endpoints.ValidationOptions{
+		AllowPrivate: f.allowPrivate,
+	}); err != nil {
 		return endpoints.Endpoint{}, err
 	}
 	ep.ID = bson.NewObjectID()
@@ -90,8 +96,15 @@ func (f *fakeEndpointsStore) Disable(_ context.Context, tenantID string, id bson
 }
 
 func newEndpointsTestMux(store endpointsStore) http.Handler {
+	return newEndpointsTestMuxWithOptions(store, EndpointsHandlerOptions{})
+}
+
+func newEndpointsTestMuxWithOptions(
+	store endpointsStore,
+	opts EndpointsHandlerOptions,
+) http.Handler {
 	mux := http.NewServeMux()
-	NewEndpointsHandler(store).Register(mux)
+	NewEndpointsHandlerWithOptions(store, opts).Register(mux)
 	return auth.Middleware(
 		auth.LegacyResolver{Key: testAPIKey, Tenant: tenant.TenantID(testTenantID)},
 		nil,
@@ -429,6 +442,76 @@ func TestEndpointsRejectsSSRFOnCreateAndUpdate(t *testing.T) {
 			rec := performEndpointRequest(mux, http.MethodPatch, "/v1/endpoints/"+id.Hex(), body, testAPIKey)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("PATCH %s returned %d, want 400: %s", target, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestEndpointsAllowPrivateConfiguration(t *testing.T) {
+	privateURLs := []string{
+		"http://127.0.0.1:8080/hook",
+		"http://localhost:8080/hook",
+		"http://db.corp.internal/hook",
+	}
+
+	for _, allow := range []bool{false, true} {
+		name := "denied"
+		if allow {
+			name = "allowed"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			id := bson.NewObjectID()
+			store := &fakeEndpointsStore{
+				allowPrivate: allow,
+				updated: endpoints.Endpoint{
+					ID:          id,
+					Name:        "billing",
+					URL:         "https://example.com/hook",
+					Enabled:     true,
+					MaxAttempts: 8,
+				},
+			}
+			mux := newEndpointsTestMuxWithOptions(store, EndpointsHandlerOptions{
+				AllowPrivateWebhookURLs: allow,
+			})
+
+			for _, target := range privateURLs {
+				t.Run("create "+target, func(t *testing.T) {
+					body := `{"name":"private","url":"` + target + `","max_attempts":8}`
+					rec := performEndpointRequest(
+						mux, http.MethodPost, "/v1/endpoints", body, testAPIKey,
+					)
+
+					want := http.StatusBadRequest
+					if allow {
+						want = http.StatusCreated
+					}
+					if rec.Code != want {
+						t.Fatalf("POST %s returned %d, want %d: %s",
+							target, rec.Code, want, rec.Body.String())
+					}
+				})
+
+				t.Run("update "+target, func(t *testing.T) {
+					body := `{"url":"` + target + `"}`
+					rec := performEndpointRequest(
+						mux,
+						http.MethodPatch,
+						"/v1/endpoints/"+id.Hex(),
+						body,
+						testAPIKey,
+					)
+
+					want := http.StatusBadRequest
+					if allow {
+						want = http.StatusOK
+					}
+					if rec.Code != want {
+						t.Fatalf("PATCH %s returned %d, want %d: %s",
+							target, rec.Code, want, rec.Body.String())
+					}
+				})
 			}
 		})
 	}

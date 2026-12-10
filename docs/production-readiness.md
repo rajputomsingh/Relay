@@ -53,6 +53,7 @@ Legend:
 | PATCH `/v1/endpoints/{id}` SSRF rejected   | ✅     | `TestEndpointsRejectsSSRFOnCreateAndUpdate` (returns HTTP 400)               |
 | Worker dialer blocks SSRF & DNS rebinding  | ✅     | `TestWorkerHTTPClientBlocksSSRFAndDNSRebinding` (`net.Dialer.Control`, `Proxy: nil`) |
 | Claim-time URL re-validation               | ✅     | `Worker.claim` validates endpoint URL before dispatch                        |
+| Allow-private override is explicit & global | ✅     | `RELAY_WEBHOOK_URL_ALLOW_PRIVATE` disables SSRF checks for every tenant; `TestEndpointsAllowPrivateConfiguration` covers endpoint create and update |
 
 ---
 

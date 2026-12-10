@@ -26,8 +26,10 @@ type Config struct {
 	MaxDeliveryAttempts  int
 	WebhookSigningSecret string
 
-	// AllowPrivateWebhookURLs permits RFC 1918, loopback, and link-local
-	// webhook destinations (for both RELAY_WEBHOOK_URL and outbound delivery).
+	// AllowPrivateWebhookURLs permits RFC 1918, loopback, link-local, and
+	// internal endpoint destinations across bootstrap validation, endpoint
+	// create/update, claim-time checks, and outbound delivery. It is a global
+	// switch that widens the trust boundary for every tenant endpoint.
 	// Default false.
 	AllowPrivateWebhookURLs bool
 

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/rajputomsingh/relay/internal/security"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -16,19 +17,46 @@ var ErrNotFound = errors.New("endpoint not found")
 var ErrNameConflict = errors.New("endpoint name already exists")
 var ErrMissingTenant = errors.New("tenant ID is required")
 
+// StoreOptions configures endpoint persistence validation.
+type StoreOptions struct {
+	// AllowPrivateWebhookURLs permits private, loopback, link-local, and
+	// internal endpoint URLs. It mirrors RELAY_WEBHOOK_URL_ALLOW_PRIVATE.
+	AllowPrivateWebhookURLs bool
+
+	// Resolver overrides DNS lookups during URL validation.
+	// Defaults to net.DefaultResolver when nil.
+	Resolver security.Resolver
+}
+
 type Store struct {
 	collection *mongo.Collection
+	options    StoreOptions
 }
 
 func NewStore(collection *mongo.Collection) *Store {
-	return &Store{collection: collection}
+	return NewStoreWithOptions(collection, StoreOptions{})
+}
+
+// NewStoreWithOptions creates a Store that validates endpoint URLs with opts.
+func NewStoreWithOptions(
+	collection *mongo.Collection,
+	opts StoreOptions,
+) *Store {
+	return &Store{collection: collection, options: opts}
+}
+
+func (s *Store) validationOptions() ValidationOptions {
+	return ValidationOptions{
+		AllowPrivate: s.options.AllowPrivateWebhookURLs,
+		Resolver:     s.options.Resolver,
+	}
 }
 
 func (s *Store) Create(ctx context.Context, ep Endpoint) (Endpoint, error) {
 	if ep.TenantID == "" {
 		return Endpoint{}, ErrMissingTenant
 	}
-	if err := ep.Validate(); err != nil {
+	if err := ep.ValidateWithOptions(s.validationOptions()); err != nil {
 		return Endpoint{}, err
 	}
 
@@ -110,7 +138,7 @@ func (s *Store) Update(ctx context.Context, tenantID string, id bson.ObjectID, u
 		return Endpoint{}, err
 	}
 
-	if err := update.Apply(&existing); err != nil {
+	if err := update.ApplyWithOptions(&existing, s.validationOptions()); err != nil {
 		return Endpoint{}, err
 	}
 	existing.UpdatedAt = time.Now().UTC()

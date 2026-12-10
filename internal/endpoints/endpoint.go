@@ -16,6 +16,18 @@ import (
 // ErrInvalidEndpoint indicates an endpoint failed field or URL validation.
 var ErrInvalidEndpoint = errors.New("invalid endpoint")
 
+// ValidationOptions configures endpoint URL SSRF validation.
+type ValidationOptions struct {
+	// AllowPrivate permits private, loopback, link-local, and internal
+	// destinations. It mirrors RELAY_WEBHOOK_URL_ALLOW_PRIVATE: enabling it
+	// widens the trust boundary for every tenant endpoint, not one endpoint.
+	AllowPrivate bool
+
+	// Resolver overrides DNS lookups during URL validation.
+	// Defaults to net.DefaultResolver when nil.
+	Resolver security.Resolver
+}
+
 // EventFilter selects which events an endpoint receives.
 // An empty slice means "match all".
 type EventFilter struct {
@@ -79,6 +91,12 @@ type Endpoint struct {
 // point to any blocked address are rejected. Delivery workers also enforce the
 // same IP policy at TCP dial time via net.Dialer.Control.
 func (e *Endpoint) Validate() error {
+	return e.ValidateWithOptions(ValidationOptions{})
+}
+
+// ValidateWithOptions checks the endpoint's fields before persisting, applying
+// opts to the destination URL SSRF policy.
+func (e *Endpoint) ValidateWithOptions(opts ValidationOptions) error {
 	e.Name = strings.TrimSpace(e.Name)
 	e.URL = strings.TrimSpace(e.URL)
 	e.SigningSecret = strings.TrimSpace(e.SigningSecret)
@@ -98,7 +116,7 @@ func (e *Endpoint) Validate() error {
 		)
 	}
 
-	if err := ValidateURL(e.URL); err != nil {
+	if err := ValidateURLWithOptions(context.Background(), e.URL, opts); err != nil {
 		return err
 	}
 
@@ -112,17 +130,28 @@ func (e *Endpoint) Validate() error {
 }
 
 // ValidateURL verifies that rawURL is an absolute HTTP(S) URL without userinfo
-// and passes SSRF destination checks using the default DNS resolver.
+// and passes SSRF destination checks using the default DNS resolver and the
+// default deny-private policy.
 func ValidateURL(rawURL string) error {
-	return ValidateURLWithResolver(context.Background(), rawURL, nil)
+	return ValidateURLWithOptions(context.Background(), rawURL, ValidationOptions{})
 }
 
 // ValidateURLWithResolver verifies rawURL against SSRF rules using resolver
-// for DNS lookups.
+// for DNS lookups and the default deny-private policy.
 func ValidateURLWithResolver(
 	ctx context.Context,
 	rawURL string,
 	resolver security.Resolver,
+) error {
+	return ValidateURLWithOptions(ctx, rawURL, ValidationOptions{Resolver: resolver})
+}
+
+// ValidateURLWithOptions verifies that rawURL is an absolute HTTP(S) URL
+// without userinfo and passes the SSRF destination policy in opts.
+func ValidateURLWithOptions(
+	ctx context.Context,
+	rawURL string,
+	opts ValidationOptions,
 ) error {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
@@ -141,7 +170,10 @@ func ValidateURLWithResolver(
 	if err := security.ValidateDestinationURL(
 		ctx,
 		u,
-		security.DestinationOptions{Resolver: resolver},
+		security.DestinationOptions{
+			AllowPrivate: opts.AllowPrivate,
+			Resolver:     opts.Resolver,
+		},
 	); err != nil {
 		return errors.New(
 			"endpoint URL must not target a private, loopback, or link-local address",
@@ -188,8 +220,15 @@ type Update struct {
 	Enabled       *bool        `json:"enabled,omitempty"`
 }
 
-// Apply merges the update into the endpoint and validates the result.
+// Apply merges the update into the endpoint and validates the result with the
+// default deny-private policy.
 func (u Update) Apply(e *Endpoint) error {
+	return u.ApplyWithOptions(e, ValidationOptions{})
+}
+
+// ApplyWithOptions merges the update into the endpoint and validates the
+// result using opts.
+func (u Update) ApplyWithOptions(e *Endpoint, opts ValidationOptions) error {
 	if u.Name != nil {
 		e.Name = *u.Name
 	}
@@ -218,7 +257,7 @@ func (u Update) Apply(e *Endpoint) error {
 			e.DisabledAt = nil
 		}
 	}
-	if err := e.Validate(); err != nil {
+	if err := e.ValidateWithOptions(opts); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidEndpoint, err)
 	}
 	return nil

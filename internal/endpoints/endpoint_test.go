@@ -344,6 +344,56 @@ func TestValidateURLWithResolverSSRF(t *testing.T) {
 	})
 }
 
+func TestValidateURLWithOptionsAllowPrivate(t *testing.T) {
+	privateURLs := []string{
+		"http://127.0.0.1:8080/hook",
+		"http://localhost:8080/hook",
+		"http://db.corp.internal/hook",
+	}
+
+	for _, target := range privateURLs {
+		t.Run(target, func(t *testing.T) {
+			if err := ValidateURLWithOptions(
+				context.Background(),
+				target,
+				ValidationOptions{AllowPrivate: true},
+			); err != nil {
+				t.Fatalf("expected private destination to be allowed: %v", err)
+			}
+
+			if err := ValidateURL(target); err == nil {
+				t.Fatal("default policy must reject private destination")
+			}
+		})
+	}
+}
+
+func TestUpdateApplyWithOptionsAllowPrivate(t *testing.T) {
+	ep := Endpoint{
+		Name:        "billing",
+		URL:         "https://example.com/hook",
+		MaxAttempts: 5,
+		Enabled:     true,
+	}
+	privateURL := "http://127.0.0.1:8080/hook"
+
+	err := (Update{URL: &privateURL}).ApplyWithOptions(
+		&ep,
+		ValidationOptions{AllowPrivate: true},
+	)
+	if err != nil {
+		t.Fatalf("expected update to allow private URL: %v", err)
+	}
+	if ep.URL != privateURL {
+		t.Fatalf("URL = %q, want %q", ep.URL, privateURL)
+	}
+
+	err = (Update{URL: &privateURL}).Apply(&ep)
+	if !errors.Is(err, ErrInvalidEndpoint) {
+		t.Fatalf("default policy must reject private URL, got %v", err)
+	}
+}
+
 func TestUpdateApplyWrapsValidationErrors(t *testing.T) {
 	ep := Endpoint{
 		Name:        "billing",
