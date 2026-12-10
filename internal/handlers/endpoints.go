@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/endpoints"
+	"github.com/rajputomsingh/relay/internal/security"
 	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -25,15 +26,45 @@ type endpointsStore interface {
 	Disable(context.Context, string, bson.ObjectID) (endpoints.Endpoint, error)
 }
 
+// EndpointsHandlerOptions configures endpoint request validation.
+type EndpointsHandlerOptions struct {
+	// AllowPrivateWebhookURLs permits private, loopback, link-local, and
+	// internal endpoint URLs. It mirrors RELAY_WEBHOOK_URL_ALLOW_PRIVATE and
+	// applies to every tenant endpoint.
+	AllowPrivateWebhookURLs bool
+
+	// Resolver overrides DNS lookups during URL validation.
+	// Defaults to net.DefaultResolver when nil.
+	Resolver security.Resolver
+}
+
 // EndpointsHandler exposes tenant-scoped endpoint CRUD over HTTP.
 // Authentication and tenant resolution are handled by auth.Middleware.
 type EndpointsHandler struct {
-	store endpointsStore
+	store   endpointsStore
+	options EndpointsHandlerOptions
 }
 
-// NewEndpointsHandler creates an EndpointsHandler.
+// NewEndpointsHandler creates an EndpointsHandler with the default
+// deny-private SSRF policy.
 func NewEndpointsHandler(store endpointsStore) *EndpointsHandler {
-	return &EndpointsHandler{store: store}
+	return NewEndpointsHandlerWithOptions(store, EndpointsHandlerOptions{})
+}
+
+// NewEndpointsHandlerWithOptions creates an EndpointsHandler that validates
+// endpoint URLs with opts.
+func NewEndpointsHandlerWithOptions(
+	store endpointsStore,
+	opts EndpointsHandlerOptions,
+) *EndpointsHandler {
+	return &EndpointsHandler{store: store, options: opts}
+}
+
+func (h *EndpointsHandler) validationOptions() endpoints.ValidationOptions {
+	return endpoints.ValidationOptions{
+		AllowPrivate: h.options.AllowPrivateWebhookURLs,
+		Resolver:     h.options.Resolver,
+	}
 }
 
 // Register wires the handler into the mux.
@@ -118,7 +149,7 @@ func (h *EndpointsHandler) create(w http.ResponseWriter, r *http.Request) {
 	// Validate at the handler so client errors are rejected before any
 	// store round-trip and so the HTTP status does not depend on which
 	// store implementation is wired in.
-	if err := ep.Validate(); err != nil {
+	if err := ep.ValidateWithOptions(h.validationOptions()); err != nil {
 		writeEventJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "invalid endpoint: " + err.Error(),
 		})
@@ -191,6 +222,17 @@ func (h *EndpointsHandler) update(w http.ResponseWriter, r *http.Request) {
 	var req updateEndpointRequest
 	if !decodeBody(w, r, &req) {
 		return
+	}
+
+	if req.URL != nil {
+		if err := endpoints.ValidateURLWithOptions(
+			r.Context(), *req.URL, h.validationOptions(),
+		); err != nil {
+			writeEventJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid endpoint: " + err.Error(),
+			})
+			return
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), endpointsTimeout)
@@ -302,6 +344,10 @@ func eventFilterPtr(f endpoints.EventFilter) *endpoints.EventFilter {
 
 func writeEndpointStoreError(w http.ResponseWriter, err error, op string) {
 	switch {
+	case errors.Is(err, endpoints.ErrInvalidEndpoint):
+		writeEventJSON(w, http.StatusBadRequest, map[string]any{
+			"error": err.Error(),
+		})
 	case errors.Is(err, endpoints.ErrNotFound):
 		writeEventJSON(w, http.StatusNotFound, map[string]any{
 			"error": "endpoint not found",

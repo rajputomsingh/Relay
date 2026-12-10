@@ -1,11 +1,22 @@
 package endpoints
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net/netip"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+type stubEndpointResolver struct {
+	fn func(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+func (s stubEndpointResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return s.fn(ctx, network, host)
+}
 
 func TestEndpointValidate(t *testing.T) {
 	valid := Endpoint{
@@ -98,6 +109,41 @@ func TestEndpointValidate(t *testing.T) {
 		{
 			name:    "SSRF: link-local (cloud metadata)",
 			modify:  func(e *Endpoint) { e.URL = "https://169.254.169.254/hook" },
+			wantErr: true,
+		},
+		{
+			name:    "SSRF: IPv4-mapped IPv6 loopback",
+			modify:  func(e *Endpoint) { e.URL = "https://[::ffff:127.0.0.1]/hook" },
+			wantErr: true,
+		},
+		{
+			name:    "SSRF: IPv4-mapped IPv6 metadata",
+			modify:  func(e *Endpoint) { e.URL = "https://[::ffff:169.254.169.254]/hook" },
+			wantErr: true,
+		},
+		{
+			name:    "SSRF: unspecified 0.0.0.0",
+			modify:  func(e *Endpoint) { e.URL = "https://0.0.0.0/hook" },
+			wantErr: true,
+		},
+		{
+			name:    "SSRF: localhost",
+			modify:  func(e *Endpoint) { e.URL = "http://localhost:8080/hook" },
+			wantErr: true,
+		},
+		{
+			name:    "SSRF: metadata.google.internal",
+			modify:  func(e *Endpoint) { e.URL = "http://metadata.google.internal/computeMetadata/v1/" },
+			wantErr: true,
+		},
+		{
+			name:    "SSRF: internal corp suffix",
+			modify:  func(e *Endpoint) { e.URL = "https://vault.corp.internal/hook" },
+			wantErr: true,
+		},
+		{
+			name:    "SSRF: mDNS .local suffix",
+			modify:  func(e *Endpoint) { e.URL = "https://db.local/hook" },
 			wantErr: true,
 		},
 	}
@@ -258,5 +304,106 @@ func TestEndpointTenantIDExcludedFromJSON(t *testing.T) {
 
 	if _, ok := decoded["tenant_id"]; ok {
 		t.Fatal("tenant_id must not be exposed in JSON")
+	}
+}
+
+func TestValidateURLWithResolverSSRF(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("rejects hostname resolving to VPC private IP", func(t *testing.T) {
+		r := stubEndpointResolver{
+			fn: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("10.0.1.50")}, nil
+			},
+		}
+		if err := ValidateURLWithResolver(ctx, "https://internal.corp.example.com/hook", r); err == nil {
+			t.Fatal("expected ValidateURLWithResolver to reject private DNS target")
+		}
+	})
+
+	t.Run("rejects hostname resolving to link-local metadata IP", func(t *testing.T) {
+		r := stubEndpointResolver{
+			fn: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+			},
+		}
+		if err := ValidateURLWithResolver(ctx, "https://evil.example.com/hook", r); err == nil {
+			t.Fatal("expected ValidateURLWithResolver to reject metadata DNS target")
+		}
+	})
+
+	t.Run("accepts hostname resolving strictly to public IP", func(t *testing.T) {
+		r := stubEndpointResolver{
+			fn: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			},
+		}
+		if err := ValidateURLWithResolver(ctx, "https://public.example.com/hook", r); err != nil {
+			t.Fatalf("unexpected error for public DNS target: %v", err)
+		}
+	})
+}
+
+func TestValidateURLWithOptionsAllowPrivate(t *testing.T) {
+	privateURLs := []string{
+		"http://127.0.0.1:8080/hook",
+		"http://localhost:8080/hook",
+		"http://db.corp.internal/hook",
+	}
+
+	for _, target := range privateURLs {
+		t.Run(target, func(t *testing.T) {
+			if err := ValidateURLWithOptions(
+				context.Background(),
+				target,
+				ValidationOptions{AllowPrivate: true},
+			); err != nil {
+				t.Fatalf("expected private destination to be allowed: %v", err)
+			}
+
+			if err := ValidateURL(target); err == nil {
+				t.Fatal("default policy must reject private destination")
+			}
+		})
+	}
+}
+
+func TestUpdateApplyWithOptionsAllowPrivate(t *testing.T) {
+	ep := Endpoint{
+		Name:        "billing",
+		URL:         "https://example.com/hook",
+		MaxAttempts: 5,
+		Enabled:     true,
+	}
+	privateURL := "http://127.0.0.1:8080/hook"
+
+	err := (Update{URL: &privateURL}).ApplyWithOptions(
+		&ep,
+		ValidationOptions{AllowPrivate: true},
+	)
+	if err != nil {
+		t.Fatalf("expected update to allow private URL: %v", err)
+	}
+	if ep.URL != privateURL {
+		t.Fatalf("URL = %q, want %q", ep.URL, privateURL)
+	}
+
+	err = (Update{URL: &privateURL}).Apply(&ep)
+	if !errors.Is(err, ErrInvalidEndpoint) {
+		t.Fatalf("default policy must reject private URL, got %v", err)
+	}
+}
+
+func TestUpdateApplyWrapsValidationErrors(t *testing.T) {
+	ep := Endpoint{
+		Name:        "billing",
+		URL:         "https://example.com/hook",
+		MaxAttempts: 5,
+		Enabled:     true,
+	}
+	badURL := "http://169.254.169.254/latest"
+	err := (Update{URL: &badURL}).Apply(&ep)
+	if !errors.Is(err, ErrInvalidEndpoint) {
+		t.Fatalf("expected ErrInvalidEndpoint, got %v", err)
 	}
 }

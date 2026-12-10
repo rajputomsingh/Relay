@@ -490,7 +490,7 @@
   | `RELAY_LEGACY_TENANT_ID`          | Yes      | -             | Tenant identifier associated with the legacy API key.                                    |
   | `RELAY_METRICS_API_KEY`           | Yes      | -             | Independent operator bearer token for `GET /metrics`. Minimum 32 characters.             |
   | `RELAY_WEBHOOK_URL`               | No       | -             | Optional bootstrap URL for a default endpoint.                                           |
-  | `RELAY_WEBHOOK_URL_ALLOW_PRIVATE` | No       | `false`       | Allows private, loopback, or link-local webhook destinations when explicitly enabled.    |
+  | `RELAY_WEBHOOK_URL_ALLOW_PRIVATE` | No       | `false`       | Global SSRF bypass: allows private, loopback, link-local, and internal endpoint URLs for **every tenant**, across bootstrap validation, endpoint create/update, claim-time checks, and outbound dialing. Only enable on trusted deployments. |
   | `RELAY_WEBHOOK_SIGNING_SECRET`    | No       | -             | HMAC-SHA256 signing secret for outbound webhooks. Minimum 32 characters when configured. |
   | `RELAY_WORKER_POLL_SECONDS`       | No       | `2`           | Worker polling interval in seconds. Valid range: 1-60.                                   |
   | `RELAY_WORKER_CONCURRENCY`        | No       | `4`           | Number of parallel delivery workers. Valid range: 1-32.                                  |

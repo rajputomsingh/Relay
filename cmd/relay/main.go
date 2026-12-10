@@ -127,7 +127,12 @@ func main() {
 	deliveriesCollection := db.Collection("deliveries")
 	attemptsCollection := db.Collection("delivery_attempts")
 
-	endpointStore := endpoints.NewStore(endpointsCollection)
+	endpointStore := endpoints.NewStoreWithOptions(
+		endpointsCollection,
+		endpoints.StoreOptions{
+			AllowPrivateWebhookURLs: cfg.AllowPrivateWebhookURLs,
+		},
+	)
 
 	// Lifecycle aggregator is the sole writer of events.delivery_status.
 	aggregator := lifecycle.NewAggregator(eventsCollection, deliveriesCollection)
@@ -180,7 +185,12 @@ func main() {
 	)
 	inspectionHandler.Register(tenantMux)
 
-	endpointsHandler := handlers.NewEndpointsHandler(endpointStore)
+	endpointsHandler := handlers.NewEndpointsHandlerWithOptions(
+		endpointStore,
+		handlers.EndpointsHandlerOptions{
+			AllowPrivateWebhookURLs: cfg.AllowPrivateWebhookURLs,
+		},
+	)
 	endpointsHandler.Register(tenantMux)
 
 	endpointHealthHandler := handlers.NewEndpointHealthHandler(
@@ -275,11 +285,12 @@ func main() {
 // the delivery worker.
 func workerDeliveryConfig(cfg config.Config) delivery.Config {
 	return delivery.Config{
-		Logger:         slog.Default(),
-		Concurrency:    cfg.WorkerConcurrency,
-		RequestTimeout: 10 * time.Second,
-		PollInterval:   time.Duration(cfg.WorkerPollSeconds) * time.Second,
-		LeaseDuration:  30 * time.Second,
+		Logger:                  slog.Default(),
+		Concurrency:             cfg.WorkerConcurrency,
+		RequestTimeout:          10 * time.Second,
+		PollInterval:            time.Duration(cfg.WorkerPollSeconds) * time.Second,
+		LeaseDuration:           30 * time.Second,
+		AllowPrivateWebhookURLs: cfg.AllowPrivateWebhookURLs,
 	}
 }
 
