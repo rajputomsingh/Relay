@@ -1,15 +1,16 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
+	"github.com/rajputomsingh/relay/internal/security"
 )
 
 type Config struct {
@@ -22,11 +23,11 @@ type Config struct {
 	WebhookURL           string
 	WorkerPollSeconds    int
 	WorkerConcurrency    int
-	MaxDeliveryAttempts  int
 	WebhookSigningSecret string
 
 	// AllowPrivateWebhookURLs permits RFC 1918, loopback, and link-local
-	// destinations for RELAY_WEBHOOK_URL. Default false.
+	// webhook destinations (for both RELAY_WEBHOOK_URL and outbound delivery).
+	// Default false.
 	AllowPrivateWebhookURLs bool
 
 	// LegacyTenantIDValue is the explicit tenant mapping for the legacy
@@ -35,6 +36,10 @@ type Config struct {
 }
 
 func Load() (Config, error) {
+	return loadWithResolver(nil)
+}
+
+func loadWithResolver(resolver security.Resolver) (Config, error) {
 	// .env is a local-development fallback. Existing process environment
 	// variables take precedence over values in the file.
 	if err := godotenv.Load(); err != nil &&
@@ -126,15 +131,18 @@ func Load() (Config, error) {
 		}
 
 		if !cfg.AllowPrivateWebhookURLs {
-			if ip := net.ParseIP(u.Hostname()); ip != nil {
-				if ip.IsPrivate() ||
-					ip.IsLoopback() ||
-					ip.IsLinkLocalUnicast() {
-					return Config{}, errors.New(
-						"RELAY_WEBHOOK_URL resolves to a private, loopback, or link-local address; " +
-							"set RELAY_WEBHOOK_URL_ALLOW_PRIVATE=true to allow this",
-					)
-				}
+			if err := security.ValidateDestinationURL(
+				context.Background(),
+				u,
+				security.DestinationOptions{
+					AllowPrivate: false,
+					Resolver:     resolver,
+				},
+			); err != nil {
+				return Config{}, errors.New(
+					"RELAY_WEBHOOK_URL resolves to a private, loopback, or link-local address; " +
+						"set RELAY_WEBHOOK_URL_ALLOW_PRIVATE=true to allow this",
+				)
 			}
 		}
 	}
@@ -158,17 +166,6 @@ func Load() (Config, error) {
 		cfg.WorkerConcurrency > 32 {
 		return Config{}, errors.New(
 			"RELAY_WORKER_CONCURRENCY must be between 1 and 32",
-		)
-	}
-
-	cfg.MaxDeliveryAttempts, err = strconv.Atoi(
-		getEnv("RELAY_MAX_DELIVERY_ATTEMPTS", "8"),
-	)
-	if err != nil ||
-		cfg.MaxDeliveryAttempts < 1 ||
-		cfg.MaxDeliveryAttempts > 20 {
-		return Config{}, errors.New(
-			"RELAY_MAX_DELIVERY_ATTEMPTS must be between 1 and 20",
 		)
 	}
 
