@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -89,12 +90,6 @@ func main() {
 		slog.Error("failed to initialize mongo client", "error", err)
 		os.Exit(1)
 	}
-
-	defer func() {
-		if err := client.Disconnect(context.Background()); err != nil {
-			slog.Warn("failed to disconnect mongo client", "error", err)
-		}
-	}()
 
 	if err := client.Ping(connectCtx, readpref.Primary()); err != nil {
 		slog.Error("failed to ping mongo", "error", err)
@@ -229,10 +224,6 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	// Start the delivery worker loop.
-	go worker.Run(ctx)
-
-	// Start the reconciler loop.
 	recStore := reconciler.NewStore(db)
 	recFanout := &reconcilerFanoutAdapter{fanout: fanout}
 	rec := reconciler.New(
@@ -242,7 +233,10 @@ func main() {
 		reconciler.DefaultConfig,
 		slog.Default(),
 	)
-	go rec.Run(ctx)
+	// Track both loops so their final database work can finish before disconnect.
+	var background sync.WaitGroup
+	background.Go(func() { worker.Run(ctx) })
+	background.Go(func() { rec.Run(ctx) })
 
 	// Start the HTTP server.
 	go func() {
@@ -268,6 +262,21 @@ func main() {
 		slog.Error("graceful shutdown failed", "error", err)
 	}
 
+	backgroundDone := make(chan struct{})
+	go func() {
+		background.Wait()
+		close(backgroundDone)
+	}()
+
+	select {
+	case <-backgroundDone:
+	case <-shutdownCtx.Done():
+		slog.Warn("timed out waiting for background loops", "error", shutdownCtx.Err())
+	}
+
+	if err := client.Disconnect(shutdownCtx); err != nil {
+		slog.Warn("failed to disconnect mongo client", "error", err)
+	}
 	slog.Info("shutdown complete")
 }
 
