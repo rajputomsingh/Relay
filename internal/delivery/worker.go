@@ -25,6 +25,13 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
+const (
+	minRateLimitDeferral     = 100 * time.Millisecond
+	maxRateLimitClaimRetries = 4
+)
+
+var errRateLimited = errors.New("delivery deferred by endpoint rate limit")
+
 // Config controls the multi-endpoint delivery worker.
 type Config struct {
 	PollInterval   time.Duration
@@ -155,17 +162,7 @@ func (w *Worker) workerLoop(ctx context.Context) {
 		}
 
 		err := w.processOne(ctx)
-
-		w.healthMu.Lock()
-		w.lastPolledAt = time.Now().UTC()
-		if err == nil {
-			w.lastProcessedAt = time.Now().UTC()
-		} else if !errors.Is(err, mongo.ErrNoDocuments) && ctx.Err() == nil {
-			w.processingErrorsTotal++
-		}
-		w.healthMu.Unlock()
-
-		if err != nil && !errors.Is(err, mongo.ErrNoDocuments) && ctx.Err() == nil {
+		if w.recordPollOutcome(err, ctx.Err(), time.Now().UTC()) {
 			w.logger.Error("delivery worker processing failed", "error_type", fmt.Sprintf("%T", err))
 		}
 
@@ -175,6 +172,39 @@ func (w *Worker) workerLoop(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (w *Worker) recordPollOutcome(err error, ctxErr error, now time.Time) bool {
+	w.healthMu.Lock()
+	defer w.healthMu.Unlock()
+
+	switch {
+	case err == nil:
+		w.lastPolledAt = now
+		w.lastProcessedAt = now
+		return false
+	case errors.Is(err, mongo.ErrNoDocuments):
+		w.lastPolledAt = now
+		return false
+	case errors.Is(err, errRateLimited):
+		// Deferrals due to rate limiting are neither processed deliveries
+		// nor an idle queue; leaving lastPolledAt unchanged exposes
+		// prolonged rate-limit starvation via /v1/health.
+		return false
+	default:
+		if ctxErr == nil {
+			w.processingErrorsTotal++
+			return true
+		}
+		return false
+	}
+}
+
+func rateLimitDeferralDelay(retryAfter time.Duration) time.Duration {
+	if retryAfter < minRateLimitDeferral {
+		return minRateLimitDeferral
+	}
+	return retryAfter
 }
 
 func (w *Worker) LastProcessedAt() time.Time {
@@ -240,6 +270,9 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 				"lease_until": bson.M{"$lte": now},
 			},
 		},
+	}
+	if throttled := w.rateLimiter.throttledEndpoints(); len(throttled) > 0 {
+		filter["endpoint_id"] = bson.M{"$nin": throttled}
 	}
 
 	update := bson.M{
@@ -402,27 +435,49 @@ func (w *Worker) failExhaustedLeases(ctx context.Context) error {
 }
 
 func (w *Worker) processOne(ctx context.Context) error {
-	claim, err := w.claim(ctx)
-	if err != nil {
-		return err
+	var (
+		claim       claimResult
+		rateLimited bool
+	)
+
+	for attempt := 0; attempt <= maxRateLimitClaimRetries; attempt++ {
+		c, err := w.claim(ctx)
+		if err != nil {
+			if errors.Is(err, mongo.ErrNoDocuments) && rateLimited {
+				return errRateLimited
+			}
+			return err
+		}
+
+		allowed, retryAfter := w.rateLimiter.allow(c.Endpoint.ID, c.Endpoint.RateLimitRPS)
+		if allowed {
+			claim = c
+			rateLimited = false
+			break
+		}
+
+		rateLimited = true
+		delay := rateLimitDeferralDelay(retryAfter)
+		w.logger.Info("delivery deferred by endpoint rate limit",
+			"delivery_id", c.Delivery.ID.Hex(),
+			"endpoint_id", c.Endpoint.ID.Hex(),
+			"rate_limit_rps", c.Endpoint.RateLimitRPS,
+			"defer_ms", delay.Milliseconds())
+		if err := w.releaseClaim(ctx, c.Delivery, delay); err != nil {
+			w.logger.Error("failed to release rate-limited claim",
+				"delivery_id", c.Delivery.ID.Hex(),
+				"error_type", fmt.Sprintf("%T", err))
+			return err
+		}
+	}
+
+	if rateLimited {
+		return errRateLimited
 	}
 
 	delivery := claim.Delivery
 	event := claim.Event
 	endpoint := claim.Endpoint
-
-	if !w.rateLimiter.allow(endpoint.ID, endpoint.RateLimitRPS) {
-		w.logger.Info("delivery deferred by endpoint rate limit",
-			"delivery_id", delivery.ID.Hex(),
-			"endpoint_id", endpoint.ID.Hex(),
-			"rate_limit_rps", endpoint.RateLimitRPS)
-		if err := w.releaseClaim(ctx, delivery); err != nil {
-			w.logger.Error("failed to release rate-limited claim",
-				"delivery_id", delivery.ID.Hex(),
-				"error_type", fmt.Sprintf("%T", err))
-		}
-		return mongo.ErrNoDocuments
-	}
 
 	w.inFlight.Add(1)
 	defer w.inFlight.Add(-1)
@@ -566,14 +621,22 @@ func (w *Worker) processOne(ctx context.Context) error {
 	return w.recordSuccess(ctx, delivery)
 }
 
-func (w *Worker) releaseClaim(ctx context.Context, delivery Delivery) error {
+func (w *Worker) releaseClaim(ctx context.Context, delivery Delivery, delay time.Duration) error {
 	now := time.Now().UTC()
+
+	set := bson.M{
+		"status":     StatusPending,
+		"updated_at": now,
+	}
+	if delay > 0 {
+		set["next_attempt_at"] = now.Add(delay)
+	}
 
 	result, err := w.deliveries.UpdateOne(
 		ctx,
 		bson.M{"_id": delivery.ID, "tenant_id": delivery.TenantID, "status": StatusProcessing, "lease_token": delivery.LeaseToken},
 		bson.M{
-			"$set":   bson.M{"status": StatusPending, "updated_at": now},
+			"$set":   set,
 			"$unset": bson.M{"lease_until": "", "lease_token": ""},
 		},
 	)

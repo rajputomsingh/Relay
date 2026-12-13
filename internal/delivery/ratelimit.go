@@ -1,6 +1,7 @@
 package delivery
 
 import (
+	"math"
 	"sync"
 	"time"
 
@@ -8,11 +9,13 @@ import (
 )
 
 // rateLimiter tracks per-endpoint request rates using token buckets.
-// Buckets are created lazily and never removed — the number of
-// endpoints is operator-controlled and small.
+// Buckets are created lazily and never removed unless an endpoint's
+// limit is disabled — the number of endpoints is operator-controlled
+// and small.
 //
 // Capacity equals the configured rate, allowing one-second bursts.
-// Long-run throughput is bounded by the configured rate.
+// Long-run throughput is bounded by the configured rate per Relay
+// instance.
 type rateLimiter struct {
 	mu      sync.Mutex
 	buckets map[bson.ObjectID]*tokenBucket
@@ -32,17 +35,19 @@ func newRateLimiter() *rateLimiter {
 }
 
 // allow reports whether one request to the given endpoint may proceed
-// now. rps == 0 means unlimited.
+// now. rps <= 0 means unlimited. When denied, the second return value
+// is the estimated duration until at least one token is available.
 func (r *rateLimiter) allow(
 	endpointID bson.ObjectID,
 	rps int,
-) bool {
-	if rps <= 0 {
-		return true
-	}
-
+) (bool, time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if rps <= 0 {
+		delete(r.buckets, endpointID)
+		return true, 0
+	}
 
 	bucket, ok := r.buckets[endpointID]
 	now := time.Now()
@@ -55,20 +60,65 @@ func (r *rateLimiter) allow(
 			tokens:   float64(rps) - 1,
 			last:     now,
 		}
-		return true
+		return true, 0
+	}
+
+	if bucket.rate != float64(rps) {
+		bucket.rate = float64(rps)
+		bucket.capacity = float64(rps)
 	}
 
 	elapsed := now.Sub(bucket.last).Seconds()
-	bucket.tokens += elapsed * bucket.rate
+	if elapsed > 0 {
+		bucket.tokens += elapsed * bucket.rate
+	}
 	if bucket.tokens > bucket.capacity {
 		bucket.tokens = bucket.capacity
 	}
 	bucket.last = now
 
 	if bucket.tokens < 1 {
-		return false
+		deficit := 1.0 - bucket.tokens
+		wait := time.Duration(math.Ceil((deficit / bucket.rate) * float64(time.Second)))
+		if wait <= 0 {
+			wait = time.Millisecond
+		}
+		return false, wait
 	}
 
 	bucket.tokens--
-	return true
+	return true, 0
+}
+
+// throttledEndpoints returns the IDs of endpoints whose buckets
+// currently have less than one token available. Calling this before
+// claiming prevents spin-claiming rate-limited deliveries and avoids
+// starving other endpoints.
+func (r *rateLimiter) throttledEndpoints() []bson.ObjectID {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if len(r.buckets) == 0 {
+		return nil
+	}
+
+	now := time.Now()
+	var throttled []bson.ObjectID
+	for id, bucket := range r.buckets {
+		if bucket.rate <= 0 {
+			continue
+		}
+		elapsed := now.Sub(bucket.last).Seconds()
+		projected := bucket.tokens
+		if elapsed > 0 {
+			projected += elapsed * bucket.rate
+		}
+		if projected > bucket.capacity {
+			projected = bucket.capacity
+		}
+		if projected < 1 {
+			throttled = append(throttled, id)
+		}
+	}
+	return throttled
 }

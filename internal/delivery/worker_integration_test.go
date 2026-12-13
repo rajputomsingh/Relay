@@ -1319,7 +1319,7 @@ func TestWorkerIntegrationReleaseClaimFencedByLeaseToken(t *testing.T) {
 
 	stale := Delivery{ID: deliveryID, LeaseToken: "stale-token"}
 
-	if err := worker.releaseClaim(context.Background(), stale); err != nil {
+	if err := worker.releaseClaim(context.Background(), stale, 100*time.Millisecond); err != nil {
 		t.Fatalf("release stale claim: %v", err)
 	}
 
@@ -1349,7 +1349,8 @@ func TestWorkerIntegrationReleaseClaimDoesNotConsumeAttempt(t *testing.T) {
 		t.Fatalf("claim delivery: %v", err)
 	}
 
-	if err := worker.releaseClaim(context.Background(), claim.Delivery); err != nil {
+	beforeRelease := time.Now().UTC()
+	if err := worker.releaseClaim(context.Background(), claim.Delivery, 250*time.Millisecond); err != nil {
 		t.Fatalf("release claim: %v", err)
 	}
 
@@ -1363,8 +1364,11 @@ func TestWorkerIntegrationReleaseClaimDoesNotConsumeAttempt(t *testing.T) {
 	if state.LeaseUntil != nil {
 		t.Errorf("lease_until = %v; want unset", state.LeaseUntil)
 	}
-	if state.NextAttemptAt != nil {
-		t.Errorf("next_attempt_at = %v; want unset", state.NextAttemptAt)
+	if state.NextAttemptAt == nil {
+		t.Fatal("next_attempt_at = nil; want deferred timestamp")
+	}
+	if state.NextAttemptAt.Before(beforeRelease) {
+		t.Errorf("next_attempt_at = %v; want at or after %v", state.NextAttemptAt, beforeRelease)
 	}
 	if state.LastError != "" {
 		t.Errorf("last_error = %q; want empty", state.LastError)
@@ -1519,6 +1523,89 @@ func TestWorkerIntegrationRateLimitIndependentEndpoints(t *testing.T) {
 
 	if limitedCount.Load() >= limitedTotal {
 		t.Errorf("limited endpoint received %d requests within 3s at %d rps; limit was not enforced",
+			limitedCount.Load(), rateLimitRPS)
+	}
+
+	cancel()
+	<-done
+}
+
+func TestWorkerIntegrationRateLimitIndependentEndpointsSingleWorker(t *testing.T) {
+	db := newWorkerIntegrationDB(t)
+
+	const (
+		limitedTotal   = 10
+		unlimitedTotal = 5
+		rateLimitRPS   = 1
+	)
+
+	var (
+		limitedCount   atomic.Int64
+		unlimitedCount atomic.Int64
+	)
+
+	limitedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limitedCount.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer limitedServer.Close()
+
+	unlimitedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		unlimitedCount.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer unlimitedServer.Close()
+
+	limitedEndpointID := insertWorkerIntegrationEndpointWithRateLimit(
+		t, db.endpoints, limitedServer.URL, "", 3, rateLimitRPS,
+	)
+	unlimitedEndpointID := insertWorkerIntegrationEndpointWithRateLimit(
+		t, db.endpoints, unlimitedServer.URL, "", 3, 0,
+	)
+
+	for i := 0; i < limitedTotal; i++ {
+		eventID := insertWorkerIntegrationEvent(t, db.events)
+		insertWorkerIntegrationDelivery(t, db.deliveries, eventID, limitedEndpointID, 3)
+	}
+	for i := 0; i < unlimitedTotal; i++ {
+		eventID := insertWorkerIntegrationEvent(t, db.events)
+		insertWorkerIntegrationDelivery(t, db.deliveries, eventID, unlimitedEndpointID, 3)
+	}
+
+	worker := NewWorker(
+		db.events,
+		db.endpoints,
+		db.deliveries,
+		db.attempts,
+		newTestAggregator(db),
+		Config{
+			PollInterval:   50 * time.Millisecond,
+			RequestTimeout: 3 * time.Second,
+			LeaseDuration:  30 * time.Second,
+			Concurrency:    1,
+		},
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(ctx)
+	}()
+
+	waitForCondition(
+		t,
+		"unlimited endpoint delivered all events with single worker",
+		2*time.Second,
+		func() bool {
+			return unlimitedCount.Load() == unlimitedTotal
+		},
+	)
+
+	if limitedCount.Load() >= limitedTotal {
+		t.Errorf("limited endpoint received %d requests within 2s at %d rps; limit was not enforced",
 			limitedCount.Load(), rateLimitRPS)
 	}
 

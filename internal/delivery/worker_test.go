@@ -1,11 +1,15 @@
 package delivery
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 func TestParseRetryAfter(t *testing.T) {
@@ -233,8 +237,9 @@ func TestRateLimiterUnlimited(t *testing.T) {
 	id := bson.NewObjectID()
 
 	for i := 0; i < 1000; i++ {
-		if !rl.allow(id, 0) {
-			t.Fatalf("unlimited limiter denied request %d", i)
+		allowed, retryAfter := rl.allow(id, 0)
+		if !allowed || retryAfter != 0 {
+			t.Fatalf("unlimited limiter denied request %d: allowed=%v retryAfter=%v", i, allowed, retryAfter)
 		}
 	}
 }
@@ -246,13 +251,17 @@ func TestRateLimiterRespectsRate(t *testing.T) {
 	const rps = 5
 
 	for i := 0; i < rps; i++ {
-		if !rl.allow(id, rps) {
+		if allowed, _ := rl.allow(id, rps); !allowed {
 			t.Fatalf("request %d within capacity was denied", i)
 		}
 	}
 
-	if rl.allow(id, rps) {
+	allowed, retryAfter := rl.allow(id, rps)
+	if allowed {
 		t.Fatal("request beyond capacity was allowed")
+	}
+	if retryAfter <= 0 || retryAfter > time.Second {
+		t.Fatalf("retryAfter = %v; want in (0, 1s]", retryAfter)
 	}
 }
 
@@ -265,13 +274,13 @@ func TestRateLimiterRefillsOverTime(t *testing.T) {
 	for i := 0; i < rps; i++ {
 		rl.allow(id, rps)
 	}
-	if rl.allow(id, rps) {
+	if allowed, _ := rl.allow(id, rps); allowed {
 		t.Fatal("bucket should be empty")
 	}
 
 	time.Sleep(250 * time.Millisecond)
 
-	if !rl.allow(id, rps) {
+	if allowed, _ := rl.allow(id, rps); !allowed {
 		t.Fatal("bucket should have refilled at least one token")
 	}
 }
@@ -284,11 +293,152 @@ func TestRateLimiterIndependentPerEndpoint(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		rl.allow(a, 3)
 	}
-	if rl.allow(a, 3) {
+	if allowed, _ := rl.allow(a, 3); allowed {
 		t.Fatal("A should be exhausted")
 	}
 
-	if !rl.allow(b, 3) {
+	if allowed, _ := rl.allow(b, 3); !allowed {
 		t.Fatal("B should have full capacity")
 	}
+}
+
+func TestRateLimiterThrottledEndpointsAndDynamicUpdates(t *testing.T) {
+	rl := newRateLimiter()
+	throttledID := bson.NewObjectID()
+	healthyID := bson.NewObjectID()
+
+	// Consume the single token for throttledID (1 RPS) and one of two for healthyID.
+	if allowed, _ := rl.allow(throttledID, 1); !allowed {
+		t.Fatal("initial request for throttledID should be allowed")
+	}
+	if allowed, _ := rl.allow(healthyID, 2); !allowed {
+		t.Fatal("initial request for healthyID should be allowed")
+	}
+
+	throttled := rl.throttledEndpoints()
+	if len(throttled) != 1 || throttled[0] != throttledID {
+		t.Fatalf("throttledEndpoints() = %v; want [%s]", throttled, throttledID.Hex())
+	}
+
+	// Disabling the rate limit (rps=0) immediately clears the bucket.
+	if allowed, retryAfter := rl.allow(throttledID, 0); !allowed || retryAfter != 0 {
+		t.Fatalf("allow with rps=0 got (%v, %v); want (true, 0)", allowed, retryAfter)
+	}
+	if got := rl.throttledEndpoints(); len(got) != 0 {
+		t.Fatalf("throttledEndpoints() after disabling = %v; want empty", got)
+	}
+
+	// Lowering RPS dynamically constrains the existing bucket.
+	if allowed, _ := rl.allow(healthyID, 1); !allowed {
+		t.Fatal("second request should succeed after clamping capacity")
+	}
+	if allowed, _ := rl.allow(healthyID, 1); allowed {
+		t.Fatal("third request should be denied at updated rate=1")
+	}
+}
+
+func TestRateLimitDeferralDelay(t *testing.T) {
+	if got := rateLimitDeferralDelay(10 * time.Millisecond); got != minRateLimitDeferral {
+		t.Errorf("rateLimitDeferralDelay(10ms) = %v; want %v", got, minRateLimitDeferral)
+	}
+	if got := rateLimitDeferralDelay(500 * time.Millisecond); got != 500*time.Millisecond {
+		t.Errorf("rateLimitDeferralDelay(500ms) = %v; want 500ms", got)
+	}
+}
+
+func TestWorkerRecordPollOutcome(t *testing.T) {
+	newTestWorker := func() *Worker {
+		return NewWorker(nil, nil, nil, nil, nil, Config{
+			PollInterval:   time.Second,
+			RequestTimeout: 5 * time.Second,
+			LeaseDuration:  30 * time.Second,
+			Concurrency:    1,
+		})
+	}
+
+	t.Run("successful delivery updates polled and processed timestamps", func(t *testing.T) {
+		w := newTestWorker()
+		t1 := time.Date(2026, time.December, 9, 10, 0, 0, 0, time.UTC)
+
+		if shouldLog := w.recordPollOutcome(nil, nil, t1); shouldLog {
+			t.Fatal("shouldLog = true; want false on nil error")
+		}
+		if !w.LastPolledAt().Equal(t1) {
+			t.Errorf("LastPolledAt = %v; want %v", w.LastPolledAt(), t1)
+		}
+		if !w.LastProcessedAt().Equal(t1) {
+			t.Errorf("LastProcessedAt = %v; want %v", w.LastProcessedAt(), t1)
+		}
+		if w.ProcessingErrorsTotal() != 0 {
+			t.Errorf("ProcessingErrorsTotal = %d; want 0", w.ProcessingErrorsTotal())
+		}
+	})
+
+	t.Run("empty queue updates polled timestamp only", func(t *testing.T) {
+		w := newTestWorker()
+		t1 := time.Date(2026, time.December, 9, 10, 0, 0, 0, time.UTC)
+		t2 := t1.Add(5 * time.Second)
+
+		w.recordPollOutcome(nil, nil, t1)
+		if shouldLog := w.recordPollOutcome(fmt.Errorf("wrapped: %w", mongo.ErrNoDocuments), nil, t2); shouldLog {
+			t.Fatal("shouldLog = true; want false on ErrNoDocuments")
+		}
+		if !w.LastPolledAt().Equal(t2) {
+			t.Errorf("LastPolledAt = %v; want %v", w.LastPolledAt(), t2)
+		}
+		if !w.LastProcessedAt().Equal(t1) {
+			t.Errorf("LastProcessedAt = %v; want %v (unchanged)", w.LastProcessedAt(), t1)
+		}
+		if w.ProcessingErrorsTotal() != 0 {
+			t.Errorf("ProcessingErrorsTotal = %d; want 0", w.ProcessingErrorsTotal())
+		}
+	})
+
+	t.Run("rate limit deferral does not advance polled or processed timestamps", func(t *testing.T) {
+		w := newTestWorker()
+		t1 := time.Date(2026, time.December, 9, 10, 0, 0, 0, time.UTC)
+		t2 := t1.Add(30 * time.Second)
+
+		w.recordPollOutcome(nil, nil, t1)
+		if shouldLog := w.recordPollOutcome(errRateLimited, nil, t2); shouldLog {
+			t.Fatal("shouldLog = true; want false on errRateLimited")
+		}
+		if !w.LastPolledAt().Equal(t1) {
+			t.Errorf("LastPolledAt = %v; want %v (rate limit must not mask staleness)", w.LastPolledAt(), t1)
+		}
+		if !w.LastProcessedAt().Equal(t1) {
+			t.Errorf("LastProcessedAt = %v; want %v (unchanged)", w.LastProcessedAt(), t1)
+		}
+		if w.ProcessingErrorsTotal() != 0 {
+			t.Errorf("ProcessingErrorsTotal = %d; want 0", w.ProcessingErrorsTotal())
+		}
+	})
+
+	t.Run("processing error increments counter without advancing timestamps", func(t *testing.T) {
+		w := newTestWorker()
+		t1 := time.Date(2026, time.December, 9, 10, 0, 0, 0, time.UTC)
+		t2 := t1.Add(10 * time.Second)
+
+		w.recordPollOutcome(nil, nil, t1)
+		if shouldLog := w.recordPollOutcome(errors.New("mongo timeout"), nil, t2); !shouldLog {
+			t.Fatal("shouldLog = false; want true on processing error")
+		}
+		if !w.LastPolledAt().Equal(t1) {
+			t.Errorf("LastPolledAt = %v; want %v", w.LastPolledAt(), t1)
+		}
+		if !w.LastProcessedAt().Equal(t1) {
+			t.Errorf("LastProcessedAt = %v; want %v", w.LastProcessedAt(), t1)
+		}
+		if w.ProcessingErrorsTotal() != 1 {
+			t.Errorf("ProcessingErrorsTotal = %d; want 1", w.ProcessingErrorsTotal())
+		}
+
+		// Context cancellation should not increment processingErrorsTotal.
+		if shouldLog := w.recordPollOutcome(context.Canceled, context.Canceled, t2); shouldLog {
+			t.Fatal("shouldLog = true; want false when ctx is canceled")
+		}
+		if w.ProcessingErrorsTotal() != 1 {
+			t.Errorf("ProcessingErrorsTotal = %d; want 1 after canceled ctx", w.ProcessingErrorsTotal())
+		}
+	})
 }
