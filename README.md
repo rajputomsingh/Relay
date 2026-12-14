@@ -310,7 +310,7 @@ The API specification is maintained in the repository.
 
 ## Security
 
-Relay supports HMAC-SHA256 signatures for outgoing webhook requests. When an endpoint has a signing secret configured, Relay signs the original request body and includes the signature in the `X-Relay-Signature` header.
+Relay supports HMAC-SHA256 signatures for outgoing webhook requests. When an endpoint has a signing secret configured, Relay signs the original request body and includes the signature in the `X-Relay-Signature` header. The signature covers the `X-Relay-Timestamp` header as well, and receivers can enforce a freshness window with `VerifyWithFreshness` in `internal/security/signature.go` to reject replayed requests.
 
 Receiving applications should verify signatures against the raw request body using constant-time comparison. API keys and signing secrets should be kept out of source control, and production deployments should use HTTPS.
 
@@ -398,7 +398,7 @@ git diff --check
 
 ## Current Limitations
 
-Relay currently targets single-tenant deployments. Tenant isolation and per-tenant authorization are not implemented. There is no dedicated web dashboard for managing events and endpoints, and metrics collection currently queries MongoDB during Prometheus scrapes. Full network-level end-to-end testing is also an area for further work.
+Multi-tenant support is partially delivered. Tenant-scoped data paths and tenant API key resolution are implemented, but live Mongo-backed authentication (#185) and legacy record migration (#175) remain outstanding, so multi-tenant deployments are not yet production-ready. Until those land, treat Relay as single-tenant for production use. There is no dedicated web dashboard for managing events and endpoints, and metrics collection currently queries MongoDB during Prometheus scrapes. Full network-level end-to-end testing is also an area for further work.
 
 ## Roadmap
 
@@ -416,13 +416,14 @@ Relay currently targets single-tenant deployments. Tenant isolation and per-tena
 - [x] CI/CD pipeline with `golangci-lint`
 - [x] Official Go, Node.js, and Python SDKs
 - [x] `relay-cli` with signed `listen` forwarding (v1.4.0)
+- [x] Timestamped HMAC signing (`X-Relay-Timestamp`) with receiver-side freshness verification
+- [x] Automated SDK release workflows (#179)
+- [x] Multi-tenant foundations: tenant-scoped data paths and tenant API key resolution (see [RFC](docs/rfcs/0001-multi-tenant.md))
 
 ### Planned
 
-- [ ] Tenant isolation and multi-tenant authorization (see [RFC](docs/rfcs/0001-multi-tenant.md))
+- [ ] Multi-tenant completion: live Mongo-backed authentication (#185) and legacy record migration (#175)
 - [ ] Web dashboard for event inspection and replay
-- [ ] Replay attack protection with timestamped HMAC
-- [ ] Automated SDK releases
 
 ## Contributing
 

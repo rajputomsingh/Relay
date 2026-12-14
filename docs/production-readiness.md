@@ -62,7 +62,7 @@ Legend:
 | Constant-time verify          | ✅     | `hmac.Equal`                             |
 | Tampered body rejected        | ✅     | `TestVerifyRejectsTamperedBody`          |
 | Wrong secret rejected         | ✅     | `TestVerifyRejectsWrongSecret`           |
-| Stale timestamp rejected      | ✅     | `examples/webhook_receiver.py`           |
+| Stale timestamp rejected      | ✅     | `VerifyWithFreshness` in `internal/security/signature.go` |
 | Secret never logged           | ✅     | No `slog` call includes `signing_secret` |
 | Secret never in API responses | ✅     | `json:"-"` on the field                  |
 
@@ -117,8 +117,10 @@ plan around them.
 
 ### Per-endpoint rate limits are per-process
 
-Endpoints support an optional `rate_limit_rps` field enforced by an
-in-memory, per-process token bucket (`internal/delivery/ratelimit.go`).
+Endpoints support an optional `rate_limit_rps` field enforced by a
+per-endpoint, in-memory token bucket (`internal/delivery/ratelimit.go`).
+Buckets are local to each Relay process; coordinating them across
+replicas is tracked in #43.
 Because buckets are not shared across Relay processes, deploying `N`
 Relay replicas behind a load balancer allows an effective outbound rate
 of up to `N × rate_limit_rps` per endpoint. `rate_limit_rps` is a
