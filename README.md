@@ -310,7 +310,7 @@ The API specification is maintained in the repository.
 
 ## Security
 
-Relay supports HMAC-SHA256 signatures for outgoing webhook requests. When an endpoint has a signing secret configured, Relay signs the original request body and includes the signature in the `X-Relay-Signature` header. The signature covers the `X-Relay-Timestamp` header as well, and receivers can enforce a freshness window with `VerifyWithFreshness` in `internal/security/signature.go` to reject replayed requests.
+Relay supports HMAC-SHA256 signatures for outgoing webhook requests. When an endpoint has a signing secret configured, Relay signs the original request body and includes the signature in the `X-Relay-Signature` header. The HMAC signature is computed over the timestamp value from `X-Relay-Timestamp` and the original request body. Receivers can enforce a freshness window using `VerifyWithFreshness` in `internal/security/signature.go` to reject stale requests.
 
 Receiving applications should verify signatures against the raw request body using constant-time comparison. API keys and signing secrets should be kept out of source control, and production deployments should use HTTPS.
 
