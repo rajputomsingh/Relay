@@ -398,7 +398,7 @@ git diff --check
 
 ## Current Limitations
 
-Multi-tenant support is partially delivered. Tenant-scoped data paths and tenant API key resolution are implemented, but live Mongo-backed authentication (#185) and legacy record migration (#175) remain outstanding, so multi-tenant deployments are not yet production-ready. Until those land, treat Relay as single-tenant for production use. There is no dedicated web dashboard for managing events and endpoints, and metrics collection currently queries MongoDB during Prometheus scrapes. Full network-level end-to-end testing is also an area for further work.
+Multi-tenant support is partially delivered. Tenant-scoped data paths are implemented, and the legacy resolver is active in `cmd/relay/main.go`: `RELAY_API_KEY` resolves to `RELAY_LEGACY_TENANT_ID`. The Mongo-backed API key resolver (`MongoResolver` in `internal/auth`) is not yet wired into `cmd/relay/main.go`, so live Mongo-backed authentication (#185) is outstanding. Legacy record migration (#175) also remains outstanding, so multi-tenant deployments are not yet production-ready. Until those land, treat Relay as single-tenant for production use. There is no dedicated web dashboard for managing events and endpoints, and metrics collection currently queries MongoDB during Prometheus scrapes. Full network-level end-to-end testing is also an area for further work.
 
 ## Roadmap
 

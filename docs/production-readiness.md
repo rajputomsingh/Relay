@@ -120,7 +120,7 @@ plan around them.
 Endpoints support an optional `rate_limit_rps` field enforced by a
 per-endpoint, in-memory token bucket (`internal/delivery/ratelimit.go`).
 Buckets are local to each Relay process; coordinating them across
-replicas is tracked in #43.
+replicas is not implemented.
 Because buckets are not shared across Relay processes, deploying `N`
 Relay replicas behind a load balancer allows an effective outbound rate
 of up to `N × rate_limit_rps` per endpoint. `rate_limit_rps` is a
