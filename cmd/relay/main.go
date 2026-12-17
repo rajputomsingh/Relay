@@ -196,17 +196,22 @@ func main() {
 	).WithWorkerHealth(worker)
 	metricsHandler.Register(metricsMux)
 
-	// The legacy tenant key remains active until Mongo-backed key issuance
-	// and the associated migration are ready.
+	// Legacy key stays active for existing installations. Mongo-backed
+	// tenant-scoped keys are tried next. ChainResolver is first-success,
+	// so legacy credentials continue to authenticate during migration.
 	legacyResolver := auth.LegacyResolver{
 		Key:    cfg.RelayAPIKey,
 		Tenant: tenant.TenantID(cfg.LegacyTenantIDValue),
 	}
 
-	var resolver auth.Resolver = legacyResolver
+	mongoResolver := auth.MongoResolver{
+		Coll: apiKeysCollection,
+	}
 
-	// Do not activate MongoResolver until the API-key issuance path,
-	// tenant route migration, and associated integration tests are ready.
+	var resolver auth.Resolver = auth.ChainResolver{
+		legacyResolver,
+		mongoResolver,
+	}
 
 	rootHandler := newHTTPHandler(
 		tenantMux,

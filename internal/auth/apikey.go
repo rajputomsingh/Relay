@@ -17,7 +17,11 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-const apiKeyPrefix = "relay_live_"
+const APIKeyPrefix = "relay_live_"
+
+// apiKeyPrefix is kept as an internal alias so existing code and tests
+// that reference the unexported name continue to compile.
+const apiKeyPrefix = APIKeyPrefix
 
 var (
 	ErrAPIKeyStoreUnavailable = errors.New("auth: API key store unavailable")
