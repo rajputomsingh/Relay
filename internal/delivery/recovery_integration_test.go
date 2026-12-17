@@ -17,10 +17,11 @@ func newRecoveryWorker(db workerIntegrationDB, lease time.Duration) *Worker {
 		db.events, db.endpoints, db.deliveries, db.attempts,
 		newTestAggregator(db),
 		Config{
-			PollInterval:   50 * time.Millisecond,
-			RequestTimeout: 5 * time.Second,
-			LeaseDuration:  lease,
-			Concurrency:    1,
+			PollInterval:            50 * time.Millisecond,
+			RequestTimeout:          5 * time.Second,
+			LeaseDuration:           lease,
+			Concurrency:             1,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 }

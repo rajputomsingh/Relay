@@ -129,10 +129,11 @@ func TestLifecycleInvariantEndToEnd(t *testing.T) {
 	worker := delivery.NewWorker(
 		events, endpointColl, deliveries, attempts, aggregator,
 		delivery.Config{
-			PollInterval:   50 * time.Millisecond,
-			RequestTimeout: 3 * time.Second,
-			LeaseDuration:  30 * time.Second,
-			Concurrency:    1,
+			PollInterval:            50 * time.Millisecond,
+			RequestTimeout:          3 * time.Second,
+			LeaseDuration:           30 * time.Second,
+			Concurrency:             1,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 

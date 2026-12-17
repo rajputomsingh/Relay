@@ -38,8 +38,22 @@ Legend:
 | Single JSON object enforced    | ✅     | Second decode must return `io.EOF`                                |
 | Required fields validated      | ✅     | `TestCreateEventRejectsInvalidRequests`                           |
 | Idempotency-Key length bounded | ✅     | 1–128 characters                                                  |
-| Endpoint URL validated         | ✅     | `internal/endpoints/endpoint.go` — absolute HTTP(S), no user info |
-| Endpoint name bounded          | ✅     | 200 character limit                                               |
+| Endpoint URL validated         | ✅     | `internal/endpoints/endpoint.go` & `internal/security/ssrf.go` — absolute HTTP(S), no user info, private/internal/DNS SSRF guard |
+| Endpoint name bounded          | ✅     | 200 character limit                                                                                                            |
+
+---
+
+## Outbound SSRF Protection
+
+| Check                                      | Status | Evidence                                                                     |
+| ------------------------------------------ | ------ | ---------------------------------------------------------------------------- |
+| Literal non-public & mapped IPs rejected   | ✅     | `TestValidateAddr` (`127.0.0.1`, `::1`, `::ffff:*`, RFC 1918, `169.254/16`, `0.0.0.0`, CGNAT) |
+| Internal/metadata hostnames rejected       | ✅     | `TestEndpointsRejectsSSRFOnCreateAndUpdate` (`localhost`, `metadata.google.internal`, `.internal`, `.local`) |
+| DNS-resolved private targets rejected      | ✅     | `TestValidateURLWithResolverSSRF`, `TestLoadRejectsWebhookURLResolvingToPrivateIP` |
+| PATCH `/v1/endpoints/{id}` SSRF rejected   | ✅     | `TestEndpointsRejectsSSRFOnCreateAndUpdate` (returns HTTP 400)               |
+| Worker dialer blocks SSRF & DNS rebinding  | ✅     | `TestWorkerHTTPClientBlocksSSRFAndDNSRebinding` (`net.Dialer.Control`, `Proxy: nil`) |
+| Claim-time URL re-validation               | ✅     | `Worker.claim` validates endpoint URL before dispatch                        |
+| Allow-private override is explicit & global | ✅     | `RELAY_WEBHOOK_URL_ALLOW_PRIVATE` disables SSRF checks for every tenant; `TestEndpointsAllowPrivateConfiguration` covers endpoint create and update |
 
 ---
 

@@ -1,15 +1,16 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
+	"github.com/rajputomsingh/relay/internal/security"
 )
 
 type Config struct {
@@ -25,8 +26,11 @@ type Config struct {
 	MaxDeliveryAttempts  int
 	WebhookSigningSecret string
 
-	// AllowPrivateWebhookURLs permits RFC 1918, loopback, and link-local
-	// destinations for RELAY_WEBHOOK_URL. Default false.
+	// AllowPrivateWebhookURLs permits RFC 1918, loopback, link-local, and
+	// internal endpoint destinations across bootstrap validation, endpoint
+	// create/update, claim-time checks, and outbound delivery. It is a global
+	// switch that widens the trust boundary for every tenant endpoint.
+	// Default false.
 	AllowPrivateWebhookURLs bool
 
 	// LegacyTenantIDValue is the explicit tenant mapping for the legacy
@@ -35,6 +39,10 @@ type Config struct {
 }
 
 func Load() (Config, error) {
+	return loadWithResolver(nil)
+}
+
+func loadWithResolver(resolver security.Resolver) (Config, error) {
 	// .env is a local-development fallback. Existing process environment
 	// variables take precedence over values in the file.
 	if err := godotenv.Load(); err != nil &&
@@ -126,15 +134,18 @@ func Load() (Config, error) {
 		}
 
 		if !cfg.AllowPrivateWebhookURLs {
-			if ip := net.ParseIP(u.Hostname()); ip != nil {
-				if ip.IsPrivate() ||
-					ip.IsLoopback() ||
-					ip.IsLinkLocalUnicast() {
-					return Config{}, errors.New(
-						"RELAY_WEBHOOK_URL resolves to a private, loopback, or link-local address; " +
-							"set RELAY_WEBHOOK_URL_ALLOW_PRIVATE=true to allow this",
-					)
-				}
+			if err := security.ValidateDestinationURL(
+				context.Background(),
+				u,
+				security.DestinationOptions{
+					AllowPrivate: false,
+					Resolver:     resolver,
+				},
+			); err != nil {
+				return Config{}, errors.New(
+					"RELAY_WEBHOOK_URL resolves to a private, loopback, or link-local address; " +
+						"set RELAY_WEBHOOK_URL_ALLOW_PRIVATE=true to allow this",
+				)
 			}
 		}
 	}

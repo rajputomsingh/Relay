@@ -2,14 +2,31 @@
 package endpoints
 
 import (
+	"context"
 	"errors"
-	"net"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/rajputomsingh/relay/internal/security"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+// ErrInvalidEndpoint indicates an endpoint failed field or URL validation.
+var ErrInvalidEndpoint = errors.New("invalid endpoint")
+
+// ValidationOptions configures endpoint URL SSRF validation.
+type ValidationOptions struct {
+	// AllowPrivate permits private, loopback, link-local, and internal
+	// destinations. It mirrors RELAY_WEBHOOK_URL_ALLOW_PRIVATE: enabling it
+	// widens the trust boundary for every tenant endpoint, not one endpoint.
+	AllowPrivate bool
+
+	// Resolver overrides DNS lookups during URL validation.
+	// Defaults to net.DefaultResolver when nil.
+	Resolver security.Resolver
+}
 
 // EventFilter selects which events an endpoint receives.
 // An empty slice means "match all".
@@ -69,13 +86,17 @@ type Endpoint struct {
 // Validate checks the endpoint's fields before persisting.
 // It does not check uniqueness; that is enforced by the database.
 //
-// SSRF defense: literal private, loopback, and link-local IP addresses are
-// rejected. Hostname resolution is intentionally NOT performed here — that
-// would block internal DNS setups where the operator has deliberately
-// deployed Relay to deliver to internal services. Operators who need to
-// target private IPs can use the config-level RELAY_WEBHOOK_URL_ALLOW_PRIVATE
-// flag with a URL that goes through a resolver.
+// SSRF defense: literal private, loopback, link-local, unspecified, multicast,
+// and reserved IP addresses, internal hostnames, and DNS resolutions that
+// point to any blocked address are rejected. Delivery workers also enforce the
+// same IP policy at TCP dial time via net.Dialer.Control.
 func (e *Endpoint) Validate() error {
+	return e.ValidateWithOptions(ValidationOptions{})
+}
+
+// ValidateWithOptions checks the endpoint's fields before persisting, applying
+// opts to the destination URL SSRF policy.
+func (e *Endpoint) ValidateWithOptions(opts ValidationOptions) error {
 	e.Name = strings.TrimSpace(e.Name)
 	e.URL = strings.TrimSpace(e.URL)
 	e.SigningSecret = strings.TrimSpace(e.SigningSecret)
@@ -95,7 +116,49 @@ func (e *Endpoint) Validate() error {
 		)
 	}
 
-	u, err := url.ParseRequestURI(e.URL)
+	if err := ValidateURLWithOptions(context.Background(), e.URL, opts); err != nil {
+		return err
+	}
+
+	if e.SigningSecret != "" && len(e.SigningSecret) < 32 {
+		return errors.New(
+			"signing secret must contain at least 32 characters",
+		)
+	}
+
+	return nil
+}
+
+// ValidateURL verifies that rawURL is an absolute HTTP(S) URL without userinfo
+// and passes SSRF destination checks using the default DNS resolver and the
+// default deny-private policy.
+func ValidateURL(rawURL string) error {
+	return ValidateURLWithOptions(context.Background(), rawURL, ValidationOptions{})
+}
+
+// ValidateURLWithResolver verifies rawURL against SSRF rules using resolver
+// for DNS lookups and the default deny-private policy.
+func ValidateURLWithResolver(
+	ctx context.Context,
+	rawURL string,
+	resolver security.Resolver,
+) error {
+	return ValidateURLWithOptions(ctx, rawURL, ValidationOptions{Resolver: resolver})
+}
+
+// ValidateURLWithOptions verifies that rawURL is an absolute HTTP(S) URL
+// without userinfo and passes the SSRF destination policy in opts.
+func ValidateURLWithOptions(
+	ctx context.Context,
+	rawURL string,
+	opts ValidationOptions,
+) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("endpoint URL is required")
+	}
+
+	u, err := url.ParseRequestURI(trimmed)
 	if err != nil || u.Hostname() == "" ||
 		(u.Scheme != "https" && u.Scheme != "http") ||
 		u.User != nil {
@@ -104,17 +167,16 @@ func (e *Endpoint) Validate() error {
 		)
 	}
 
-	if ip := net.ParseIP(u.Hostname()); ip != nil {
-		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-			return errors.New(
-				"endpoint URL must not target a private, loopback, or link-local address",
-			)
-		}
-	}
-
-	if e.SigningSecret != "" && len(e.SigningSecret) < 32 {
+	if err := security.ValidateDestinationURL(
+		ctx,
+		u,
+		security.DestinationOptions{
+			AllowPrivate: opts.AllowPrivate,
+			Resolver:     opts.Resolver,
+		},
+	); err != nil {
 		return errors.New(
-			"signing secret must contain at least 32 characters",
+			"endpoint URL must not target a private, loopback, or link-local address",
 		)
 	}
 
@@ -158,8 +220,15 @@ type Update struct {
 	Enabled       *bool        `json:"enabled,omitempty"`
 }
 
-// Apply merges the update into the endpoint and validates the result.
+// Apply merges the update into the endpoint and validates the result with the
+// default deny-private policy.
 func (u Update) Apply(e *Endpoint) error {
+	return u.ApplyWithOptions(e, ValidationOptions{})
+}
+
+// ApplyWithOptions merges the update into the endpoint and validates the
+// result using opts.
+func (u Update) ApplyWithOptions(e *Endpoint, opts ValidationOptions) error {
 	if u.Name != nil {
 		e.Name = *u.Name
 	}
@@ -188,5 +257,8 @@ func (u Update) Apply(e *Endpoint) error {
 			e.DisabledAt = nil
 		}
 	}
-	return e.Validate()
+	if err := e.ValidateWithOptions(opts); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidEndpoint, err)
+	}
+	return nil
 }

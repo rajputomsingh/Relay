@@ -258,10 +258,11 @@ func TestWorkerRecoversFromMongoOutage(t *testing.T) {
 		attempts,
 		lifecycle.NewAggregator(events, deliveries),
 		Config{
-			PollInterval:   200 * time.Millisecond,
-			RequestTimeout: 3 * time.Second,
-			LeaseDuration:  10 * time.Second,
-			Concurrency:    1,
+			PollInterval:            200 * time.Millisecond,
+			RequestTimeout:          3 * time.Second,
+			LeaseDuration:           10 * time.Second,
+			Concurrency:             1,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 
