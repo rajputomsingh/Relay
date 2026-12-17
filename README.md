@@ -39,7 +39,7 @@ Relay provides the core infrastructure for reliable asynchronous webhook deliver
 ## Architecture
 
 <p align="center">
-<img width="1384" height="796" alt="Relay system architecture" src="assets/architecture.png" />
+<img width="1344" height="756" alt="4a31ffcb-b1a2-4594-b671-712c12a705d5" src="https://github.com/user-attachments/assets/c643bc72-1361-4ceb-af80-af1a79e2a820" />
 </p>
 
 Relay separates event ingestion from asynchronous delivery. When an application submits an event, the API validates the request, checks its idempotency key, and persists the event in MongoDB alongside delivery records for matching endpoints.
