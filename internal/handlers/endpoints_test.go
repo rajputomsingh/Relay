@@ -393,3 +393,61 @@ func TestEndpointsStoreFailureDoesNotLeak(t *testing.T) {
 		t.Fatal("response leaked internal error details")
 	}
 }
+
+func TestEndpointsRejectsSSRFOnCreateAndUpdate(t *testing.T) {
+	id := bson.NewObjectID()
+	mux := newEndpointsTestMux(&fakeEndpointsStore{
+		updated: endpoints.Endpoint{
+			ID:          id,
+			Name:        "billing",
+			URL:         "https://example.com/hook",
+			Enabled:     true,
+			MaxAttempts: 8,
+		},
+	})
+
+	ssrfURLs := []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://127.0.0.1:8080/hook",
+		"http://[::ffff:127.0.0.1]/hook",
+		"http://localhost:8080/hook",
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"https://db.corp.internal/hook",
+	}
+
+	for _, target := range ssrfURLs {
+		t.Run("create "+target, func(t *testing.T) {
+			body := `{"name":"ssrf","url":"` + target + `","max_attempts":8}`
+			rec := performEndpointRequest(mux, http.MethodPost, "/v1/endpoints", body, testAPIKey)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("POST %s returned %d, want 400: %s", target, rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("update "+target, func(t *testing.T) {
+			body := `{"url":"` + target + `"}`
+			rec := performEndpointRequest(mux, http.MethodPatch, "/v1/endpoints/"+id.Hex(), body, testAPIKey)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("PATCH %s returned %d, want 400: %s", target, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestEndpointsUpdateMapsValidationErrorToBadRequest(t *testing.T) {
+	id := bson.NewObjectID()
+	mux := newEndpointsTestMux(&fakeEndpointsStore{
+		err: errors.Join(endpoints.ErrInvalidEndpoint, errors.New("max_attempts must be between 1 and 20")),
+	})
+
+	rec := performEndpointRequest(
+		mux,
+		http.MethodPatch,
+		"/v1/endpoints/"+id.Hex(),
+		`{"max_attempts":999}`,
+		testAPIKey,
+	)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for ErrInvalidEndpoint, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

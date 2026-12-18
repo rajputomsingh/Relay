@@ -5,12 +5,25 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/rajputomsingh/relay/internal/security"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
+
+type stubWorkerResolver struct {
+	fn func(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+func (s stubWorkerResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return s.fn(ctx, network, host)
+}
 
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, time.December, 4, 12, 0, 0, 0, time.UTC)
@@ -439,6 +452,114 @@ func TestWorkerRecordPollOutcome(t *testing.T) {
 		}
 		if w.ProcessingErrorsTotal() != 1 {
 			t.Errorf("ProcessingErrorsTotal = %d; want 1 after canceled ctx", w.ProcessingErrorsTotal())
+		}
+	})
+}
+
+func TestWorkerHTTPClientBlocksSSRFAndDNSRebinding(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	port := strings.TrimPrefix(srv.URL, "http://127.0.0.1:")
+
+	t.Run("default worker blocks literal loopback destination", func(t *testing.T) {
+		w := NewWorker(nil, nil, nil, nil, nil, Config{
+			PollInterval:   time.Second,
+			RequestTimeout: 5 * time.Second,
+			LeaseDuration:  30 * time.Second,
+			Concurrency:    1,
+		})
+
+		_, err := w.client.Post(srv.URL, "application/json", nil)
+		if !errors.Is(err, security.ErrBlockedDestination) {
+			t.Fatalf("expected ErrBlockedDestination, got %v", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 requests to loopback server, got %d", hits.Load())
+		}
+	})
+
+	t.Run("default worker blocks hostname rebinding from public IP to loopback", func(t *testing.T) {
+		var calls atomic.Int32
+		rebindResolver := stubWorkerResolver{
+			fn: func(context.Context, string, string) ([]netip.Addr, error) {
+				if calls.Add(1) == 1 {
+					return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+				}
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			},
+		}
+
+		w := newWorkerWithResolver(nil, nil, nil, nil, nil, Config{
+			PollInterval:   time.Second,
+			RequestTimeout: 5 * time.Second,
+			LeaseDuration:  30 * time.Second,
+			Concurrency:    1,
+		}, rebindResolver)
+
+		targetURL := "http://rebind.example.com:" + port + "/hook"
+		if err := w.validateEndpointURL(context.Background(), targetURL); err != nil {
+			t.Fatalf("initial claim validation with public IP failed unexpectedly: %v", err)
+		}
+
+		_, err := w.client.Post(targetURL, "application/json", nil)
+		if !errors.Is(err, security.ErrBlockedDestination) {
+			t.Fatalf("expected ErrBlockedDestination at dial time, got %v", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 requests on rebound dial, got %d", hits.Load())
+		}
+	})
+
+	t.Run("claim validation blocks private DNS and internal hostnames", func(t *testing.T) {
+		w := newWorkerWithResolver(nil, nil, nil, nil, nil, Config{
+			PollInterval:   time.Second,
+			RequestTimeout: 5 * time.Second,
+			LeaseDuration:  30 * time.Second,
+			Concurrency:    1,
+		}, stubWorkerResolver{
+			fn: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+			},
+		})
+
+		for _, u := range []string{
+			"http://169.254.169.254/latest/meta-data",
+			"http://metadata.google.internal/computeMetadata/v1/",
+			"https://internal.corp.example.com/hook",
+		} {
+			if err := w.validateEndpointURL(context.Background(), u); !errors.Is(err, security.ErrBlockedDestination) {
+				t.Fatalf("validateEndpointURL(%q) error = %v, want ErrBlockedDestination", u, err)
+			}
+		}
+	})
+
+	t.Run("AllowPrivateWebhookURLs permits loopback delivery for dev/tests", func(t *testing.T) {
+		w := NewWorker(nil, nil, nil, nil, nil, Config{
+			PollInterval:            time.Second,
+			RequestTimeout:          5 * time.Second,
+			LeaseDuration:           30 * time.Second,
+			Concurrency:             1,
+			AllowPrivateWebhookURLs: true,
+		})
+
+		if err := w.validateEndpointURL(context.Background(), srv.URL); err != nil {
+			t.Fatalf("validateEndpointURL failed with AllowPrivateWebhookURLs=true: %v", err)
+		}
+		resp, err := w.client.Post(srv.URL, "application/json", nil)
+		if err != nil {
+			t.Fatalf("client.Post failed with AllowPrivateWebhookURLs=true: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", resp.StatusCode)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 1 hit, got %d", hits.Load())
 		}
 	})
 }

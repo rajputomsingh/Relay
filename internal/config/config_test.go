@@ -1,9 +1,19 @@
 package config
 
 import (
+	"context"
+	"net/netip"
 	"strings"
 	"testing"
 )
+
+type stubConfigResolver struct {
+	fn func(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+func (s stubConfigResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return s.fn(ctx, network, host)
+}
 
 func setValidEnvironment(t *testing.T) {
 	t.Helper()
@@ -18,7 +28,6 @@ func setValidEnvironment(t *testing.T) {
 		"RELAY_WEBHOOK_URL":            "",
 		"RELAY_WORKER_POLL_SECONDS":    "2",
 		"RELAY_WORKER_CONCURRENCY":     "4",
-		"RELAY_MAX_DELIVERY_ATTEMPTS":  "8",
 		"RELAY_WEBHOOK_SIGNING_SECRET": "",
 		"RELAY_METRICS_API_KEY":        "metrics-operator-key-0123456789abcdef",
 	}
@@ -50,9 +59,6 @@ func TestLoadValidConfiguration(t *testing.T) {
 	}
 	if cfg.WorkerConcurrency != 4 {
 		t.Errorf("WorkerConcurrency = %d, want 4", cfg.WorkerConcurrency)
-	}
-	if cfg.MaxDeliveryAttempts != 8 {
-		t.Errorf("MaxDeliveryAttempts = %d, want 8", cfg.MaxDeliveryAttempts)
 	}
 }
 
@@ -254,24 +260,6 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 				t.Setenv("RELAY_WORKER_CONCURRENCY", "-1")
 			},
 		},
-		{
-			name: "delivery attempts below minimum",
-			change: func() {
-				t.Setenv("RELAY_MAX_DELIVERY_ATTEMPTS", "0")
-			},
-		},
-		{
-			name: "delivery attempts above maximum",
-			change: func() {
-				t.Setenv("RELAY_MAX_DELIVERY_ATTEMPTS", "21")
-			},
-		},
-		{
-			name: "invalid delivery attempts text",
-			change: func() {
-				t.Setenv("RELAY_MAX_DELIVERY_ATTEMPTS", "invalid")
-			},
-		},
 	}
 
 	for _, tt := range tests {
@@ -366,6 +354,11 @@ func TestLoadRejectsPrivateWebhookURL(t *testing.T) {
 		{name: "RFC1918 172.16.x", url: "https://172.16.0.1/hook"},
 		{name: "RFC1918 192.168.x", url: "https://192.168.1.1/hook"},
 		{name: "link-local", url: "https://169.254.169.254/hook"},
+		{name: "unspecified 0.0.0.0", url: "https://0.0.0.0/hook"},
+		{name: "IPv4-mapped IPv6 loopback", url: "https://[::ffff:127.0.0.1]/hook"},
+		{name: "localhost hostname", url: "http://localhost:8080/hook"},
+		{name: "GCP metadata hostname", url: "http://metadata.google.internal/computeMetadata/v1/"},
+		{name: "internal domain suffix", url: "https://webhook.corp.internal/hook"},
 	}
 
 	for _, tt := range tests {
@@ -377,6 +370,26 @@ func TestLoadRejectsPrivateWebhookURL(t *testing.T) {
 				t.Fatalf("Load() accepted private URL %q, expected error", tt.url)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsWebhookURLResolvingToPrivateIP(t *testing.T) {
+	setValidEnvironment(t)
+	t.Setenv("RELAY_WEBHOOK_URL", "https://internal.corp.example.com/hook")
+
+	resolver := stubConfigResolver{
+		fn: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("10.0.2.15")}, nil
+		},
+	}
+
+	if _, err := loadWithResolver(resolver); err == nil {
+		t.Fatal("loadWithResolver() accepted hostname resolving to private IP")
+	}
+
+	t.Setenv("RELAY_WEBHOOK_URL_ALLOW_PRIVATE", "true")
+	if _, err := loadWithResolver(resolver); err != nil {
+		t.Fatalf("loadWithResolver() rejected private URL with ALLOW_PRIVATE=true: %v", err)
 	}
 }
 

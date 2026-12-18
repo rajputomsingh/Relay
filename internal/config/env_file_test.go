@@ -21,7 +21,6 @@ var configEnvKeys = []string{
 	"RELAY_WEBHOOK_URL_ALLOW_PRIVATE",
 	"RELAY_WORKER_POLL_SECONDS",
 	"RELAY_WORKER_CONCURRENCY",
-	"RELAY_MAX_DELIVERY_ATTEMPTS",
 	"RELAY_WEBHOOK_SIGNING_SECRET",
 }
 
@@ -211,7 +210,8 @@ func TestLoadRejectsMalformedEnvFile(t *testing.T) {
 }
 
 // TestEnvExampleListsEveryConfigVariable guards acceptance criterion:
-// .env.example must list every configuration variable used by Load.
+// .env.example must list every configuration variable used by Load, and must
+// not document unknown variables that Load ignores.
 func TestEnvExampleListsEveryConfigVariable(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", ".env.example"))
 	if err != nil {
@@ -219,9 +219,25 @@ func TestEnvExampleListsEveryConfigVariable(t *testing.T) {
 	}
 	contents := string(raw)
 
+	known := make(map[string]struct{}, len(configEnvKeys))
 	for _, key := range configEnvKeys {
+		known[key] = struct{}{}
 		if !strings.Contains(contents, key+"=") {
 			t.Errorf(".env.example is missing %s=", key)
+		}
+	}
+
+	for _, line := range strings.Split(contents, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		key, _, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		if _, exists := known[key]; !exists {
+			t.Errorf(".env.example defines %q which is not in configEnvKeys", key)
 		}
 	}
 }
