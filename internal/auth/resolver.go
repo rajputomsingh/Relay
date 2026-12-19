@@ -121,5 +121,15 @@ func (c ChainResolver) Resolve(ctx context.Context, presented string) (tenant.Te
 		}
 		lastErr = err
 	}
+	// Only surface store-unavailability when the credential looks like a
+	// Mongo-issued key. Otherwise garbage keys during a Mongo outage must
+	// still be rejected as unauthorized, not reported as a backend outage.
+	if errors.Is(lastErr, ErrAPIKeyStoreUnavailable) && !looksLikeMongoKey(presented) {
+		return "", ErrInvalidKey
+	}
 	return "", lastErr
+}
+
+func looksLikeMongoKey(presented string) bool {
+	return strings.HasPrefix(presented, apiKeyPrefix)
 }

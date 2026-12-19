@@ -59,24 +59,21 @@ func TestChainResolver_AllFail(t *testing.T) {
 	}
 }
 
-func TestChainResolver_PreservesMongoStoreFailure(t *testing.T) {
+func TestChainResolver_InvalidKeyDuringMongoOutageReturns401(t *testing.T) {
 	resolver := auth.ChainResolver{
-		auth.LegacyResolver{
-			Key:    "legacy-key",
-			Tenant: "legacy",
-		},
-		auth.MongoResolver{},
+		auth.LegacyResolver{Key: "legacy-key", Tenant: "legacy"},
+		auth.MongoResolver{}, // nil collection -> ErrAPIKeyStoreUnavailable
 	}
 
-	_, err := resolver.Resolve(
-		context.Background(),
-		"mongo-issued-key",
-	)
+	// Not a relay_live_ key -> must be treated as invalid, not backend outage.
+	_, err := resolver.Resolve(context.Background(), "definitely-not-a-real-key")
+	if !errors.Is(err, auth.ErrInvalidKey) {
+		t.Fatalf("want ErrInvalidKey, got %v", err)
+	}
 
+	// Looks like a Mongo-issued key -> outage must surface as 503.
+	_, err = resolver.Resolve(context.Background(), auth.APIKeyPrefix+"some-opaque-secret")
 	if !errors.Is(err, auth.ErrAPIKeyStoreUnavailable) {
-		t.Fatalf(
-			"want ErrAPIKeyStoreUnavailable, got %v",
-			err,
-		)
+		t.Fatalf("want ErrAPIKeyStoreUnavailable, got %v", err)
 	}
 }
