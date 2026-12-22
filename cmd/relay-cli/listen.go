@@ -3,18 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/rajputomsingh/relay/internal/security"
 	relay "github.com/rajputomsingh/relay/sdk-go"
 	"github.com/spf13/cobra"
 )
@@ -129,13 +128,14 @@ func forward(ctx context.Context, target, secret string, ev relay.EventInspectio
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Relay-Event-ID", ev.ID)
-	ts := time.Now().Unix()
-	req.Header.Set("X-Relay-Timestamp", fmt.Sprintf("%d", ts))
+	ts := security.TimestampNow()
+	req.Header.Set(security.TimestampHeader, strconv.FormatInt(ts, 10))
 	if secret != "" {
-		mac := hmac.New(sha256.New, []byte(secret))
-		mac.Write(fmt.Appendf(nil, "%d.", ts))
-		mac.Write(body)
-		req.Header.Set("X-Relay-Signature", hex.EncodeToString(mac.Sum(nil)))
+		signer, err := security.NewSigner(secret)
+		if err != nil {
+			return fmt.Errorf("sign forwarded event: %w", err)
+		}
+		req.Header.Set(security.SignatureHeader, signer.SignBody(ts, body))
 	}
 
 	start := time.Now()
