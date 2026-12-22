@@ -26,7 +26,8 @@ import (
 //   - timestampHeader: value of X-Relay-Timestamp
 //   - signatureHeader: value of X-Relay-Signature
 //   - body: raw request body bytes (before any JSON unmarshaling)
-//   - maxAge: freshness window, e.g. security.DefaultMaxAge (5m)
+//   - maxAge: freshness window; required and must be positive. Five
+//     minutes (5*time.Minute) is recommended.
 //
 // Example usage in an HTTP handler:
 //
