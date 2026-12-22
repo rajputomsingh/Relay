@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	relay "github.com/rajputomsingh/relay/sdk-go"
 )
@@ -55,6 +57,42 @@ func TestForwardPostsWithSignature(t *testing.T) {
 	body := gotBody.Load().(string)
 	if len(body) == 0 || body[0] != '{' {
 		t.Errorf("body not JSON: %q", body)
+	}
+}
+
+// Forwarded requests must pass the same check receivers use for webhooks
+// sent by the Relay server.
+func TestForwardSignatureVerifiesWithSDKHelper(t *testing.T) {
+	type request struct {
+		timestamp, signature string
+		body                 []byte
+	}
+	received := make(chan request, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		received <- request{
+			timestamp: r.Header.Get("X-Relay-Timestamp"),
+			signature: r.Header.Get("X-Relay-Signature"),
+			body:      body,
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	ev := relay.EventInspection{ID: "evt_test123", Source: "test", EventType: "test.ping"}
+	secret := "test-signing-secret-not-real-1234567890"
+	if err := forward(context.Background(), srv.URL, secret, ev); err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+
+	got := <-received
+	if err := relay.VerifyWebhookSignature(
+		secret, got.timestamp, got.signature, got.body, 5*time.Minute,
+	); err != nil {
+		t.Fatalf("VerifyWebhookSignature rejected forwarded request (signature %q): %v", got.signature, err)
 	}
 }
 
