@@ -13,7 +13,10 @@ import (
 // This is the receiver-side helper. It performs two checks:
 //
 //  1. Timestamp freshness: |now - timestamp| must be <= maxAge. This
-//     prevents replay of previously captured signed requests.
+//     limits how long a captured request can be replayed, but a copy sent
+//     within the window is still accepted. Receivers should also skip
+//     events they have already processed, using the event_id in the
+//     verified body.
 //  2. HMAC: the signature must match HMAC-SHA256(secret, timestamp + "." + body).
 //
 // Both checks must pass. Any failure returns a non-nil error; the caller

@@ -55,9 +55,10 @@ func TestVerifyWebhookSignatureFreshness(t *testing.T) {
 	}
 }
 
-// A captured request must not become valid again, whether it is resent
-// unchanged or with a new timestamp.
-func TestVerifyWebhookSignatureRejectsReplay(t *testing.T) {
+// An expired request is rejected whether it is resent unchanged or with a
+// new timestamp. Duplicates inside the window are still accepted, so
+// receivers must deduplicate them.
+func TestVerifyWebhookSignatureRejectsExpiredRequestAndTimestampTampering(t *testing.T) {
 	body := []byte(`{"event_id":"abc"}`)
 	timestamp, signature := signWebhookAt(t, body, -10*time.Minute)
 
