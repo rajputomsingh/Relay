@@ -152,7 +152,7 @@ type ListEventsResponse struct {
 // ListEventsParams controls optional filters for ListEvents.
 type ListEventsParams struct {
 	// DeliveryStatus filters events by parent delivery_status.
-	// Valid values: pending, processing, delivered, failed, disabled.
+	// Valid values: pending, processing, delivered, failed, disabled, no_destination.
 	// Empty string means no filter.
 	DeliveryStatus string
 	// Limit is the page size. 1-100. Zero means server default (50).
