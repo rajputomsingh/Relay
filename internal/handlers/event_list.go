@@ -23,11 +23,12 @@ const (
 )
 
 var validDeliveryStatuses = map[string]struct{}{
-	"pending":    {},
-	"processing": {},
-	"delivered":  {},
-	"failed":     {},
-	"disabled":   {},
+	"pending":        {},
+	"processing":     {},
+	"delivered":      {},
+	"failed":         {},
+	"disabled":       {},
+	"no_destination": {},
 }
 
 type eventListCursor struct {
