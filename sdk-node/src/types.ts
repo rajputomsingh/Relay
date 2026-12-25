@@ -48,7 +48,8 @@ export interface ListEventsParams {
     | "processing"
     | "delivered"
     | "failed"
-    | "disabled";
+    | "disabled"
+    | "no_destination";
   limit?: number; // 1-100, default 50
   cursor?: string;
 }

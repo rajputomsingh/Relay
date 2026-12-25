@@ -169,3 +169,25 @@ func TestEventListRejectsUnsupportedMethod(t *testing.T) {
 		)
 	}
 }
+
+func TestValidDeliveryStatuses(t *testing.T) {
+	for _, status := range []string{"pending", "processing", "delivered", "failed", "disabled", "no_destination"} {
+		if _, ok := validDeliveryStatuses[status]; !ok {
+			t.Errorf("expected %q to be accepted", status)
+		}
+	}
+}
+
+func TestEventListAcceptsNoDestination(t *testing.T) {
+	// An invalid limit stops the request before the database query. Reaching
+	// limit validation confirms the status filter was accepted.
+	req := newEventListTestRequest("/v1/events?delivery_status=no_destination&limit=abc", testAPIKey)
+	recorder := httptest.NewRecorder()
+	newEventListTestServer().ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusBadRequest || strings.Contains(recorder.Body.String(), "invalid delivery_status") {
+		t.Fatalf("expected limit validation after accepting status, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "limit") {
+		t.Fatalf("expected limit error, got %s", recorder.Body.String())
+	}
+}

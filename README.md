@@ -296,7 +296,17 @@ The API specification is maintained in the repository.
 
 ## Security
 
-Relay supports HMAC-SHA256 signatures for outgoing webhook requests. When an endpoint has a signing secret configured, Relay signs the original request body and includes the signature in the `X-Relay-Signature` header. The HMAC signature is computed over the timestamp value from `X-Relay-Timestamp` and the original request body. Receivers can enforce a freshness window using `VerifyWithFreshness` in `internal/security/signature.go` to reject stale requests.
+Relay supports HMAC-SHA256 signatures for outgoing webhook requests. When an endpoint has a signing secret configured, Relay signs the original request body and includes the signature in the `X-Relay-Signature` header. The HMAC signature is computed over the timestamp value from `X-Relay-Timestamp` and the original request body.
+
+Receivers should verify requests with the SDK helpers, which check the signature and reject timestamps outside a freshness window:
+
+| SDK | Helper | Freshness window |
+| --- | --- | --- |
+| [Go](sdk-go/README.md#webhook-signatures) | `relay.VerifyWebhookSignature` | Required argument; pass `5*time.Minute` |
+| [Node.js](sdk-node/README.md#webhook-signatures) | `verifyWebhookSignature` | Five minutes by default |
+| [Python](sdk-python/README.md#webhook-signature-verification) | `verify_webhook_signature` | Five minutes by default |
+
+To verify requests without an SDK, follow the [webhook signing protocol](docs/webhook-signing.md).
 
 Receiving applications should verify signatures against the raw request body using constant-time comparison. API keys and signing secrets should be kept out of source control, and production deployments should use HTTPS.
 

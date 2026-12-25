@@ -144,25 +144,21 @@ after events are fetched and does not change the server-side event list.
 
 Each forwarded request includes the following headers:
 
-| Header              | Description                        |
-| ------------------- | ---------------------------------- |
-| `X-Relay-Event-ID`  | Unique identifier of the event     |
-| `X-Relay-Timestamp` | Unix timestamp in seconds          |
-| `X-Relay-Signature` | HMAC-SHA256 signature, hex-encoded |
+| Header              | Description                                         |
+| ------------------- | --------------------------------------------------- |
+| `X-Relay-Event-ID`  | Unique identifier of the event                      |
+| `X-Relay-Timestamp` | Unix timestamp in seconds                           |
+| `X-Relay-Signature` | `v1=<hex HMAC-SHA256>`, sent when `--secret` is set |
 
 ### Signature Verification
 
-When `--secret` is provided, Relay signs forwarded requests using HMAC-SHA256.
-
-The signature is calculated over:
+When `--secret` is provided, `relay-cli` signs forwarded requests the same way the Relay server signs webhooks. The signature is an HMAC-SHA256 over the timestamp, a period, and the raw request body:
 
 ```text
-timestamp.payload
+X-Relay-Signature: v1=<hex(HMAC_SHA256(secret, timestamp + "." + body))>
 ```
 
-The resulting hexadecimal signature is sent through `X-Relay-Signature`.
-
-Your local application can use this signature to verify the authenticity and integrity of forwarded requests.
+Verify forwarded requests with the SDK helpers, the same as webhooks sent by the server. See the [webhook signing protocol](webhook-signing.md) for details.
 
 Press `Ctrl+C` to stop listening.
 
