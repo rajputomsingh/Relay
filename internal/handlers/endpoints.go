@@ -301,7 +301,12 @@ func eventFilterPtr(f endpoints.EventFilter) *endpoints.EventFilter {
 }
 
 func writeEndpointStoreError(w http.ResponseWriter, err error, op string) {
+	var validationErr endpoints.ValidationError
 	switch {
+	case errors.As(err, &validationErr):
+		writeEventJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "invalid endpoint: " + validationErr.Error(),
+		})
 	case errors.Is(err, endpoints.ErrNotFound):
 		writeEventJSON(w, http.StatusNotFound, map[string]any{
 			"error": "endpoint not found",
