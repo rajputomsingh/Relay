@@ -1,0 +1,70 @@
+name: Issue Auto Labeler
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  label:
+    name: Classify issue from title
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Apply matching labels
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const title = issue.title.toLowerCase();
+
+            // Only classify actual issues, never pull requests.
+            if (issue.pull_request) return;
+
+            const rules = [
+              // Work type
+              { label: "bug", pattern: /^(fix|bugfix)(\(|:|\s)/ },
+              { label: "enhancement", pattern: /^(feat|feature)(\(|:|\s)/ },
+              { label: "tests", pattern: /^(test|tests)(\(|:|\s)/ },
+              { label: "documentation", pattern: /^(docs|documentation)(\(|:|\s)/ },
+              { label: "ci-cd", pattern: /^(ci|build)(\(|:|\s)/ },
+              { label: "chore", pattern: /^chore(\(|:|\s)/ },
+              { label: "release", pattern: /^release(\(|:|\s)/ },
+
+              // Technical areas
+              { label: "api", pattern: /\b(api|handler|endpoint|http)\b/ },
+              { label: "security", pattern: /\b(security|ssrf|auth|authentication|authorization|credential|secret)\b/ },
+              { label: "sdk", pattern: /\b(sdk|go sdk|node sdk|python sdk)\b/ },
+              { label: "cli", pattern: /\b(cli|command-line|terminal)\b/ },
+              { label: "worker", pattern: /\b(worker|delivery worker)\b/ },
+              { label: "reconciler", pattern: /\b(reconciler|reconciliation)\b/ },
+              { label: "config", pattern: /\b(config|configuration|environment variable)\b/ },
+              { label: "performance", pattern: /\b(performance|benchmark|throughput|latency|contention|profiling)\b/ },
+              { label: "reliability", pattern: /\b(reliability|recovery|retry|retries|failure|resilience|shutdown)\b/ },
+              { label: "distributed-systems", pattern: /\b(distributed|multi-instance|cluster-wide|coordination|replica|consensus)\b/ },
+              { label: "documentation", pattern: /\b(documentation|readme|guide|example)\b/ },
+
+              // Difficulty
+              { label: "advanced", pattern: /\b(advanced|distributed|concurrency|race|fencing|lease|crash consistency|contention)\b/ }
+            ];
+
+            const labels = rules
+              .filter(rule => rule.pattern.test(title))
+              .map(rule => rule.label);
+
+            if (labels.length === 0) {
+              labels.push("needs-triage");
+            }
+
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              labels: [...new Set(labels)]
+            });
+
+            core.info(`Applied labels: ${[...new Set(labels)].join(", ")}`);
