@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -64,7 +66,7 @@ func (h *EventsHandler) Register(mux *http.ServeMux) {
 
 // create godoc
 // @Summary      Submit an event
-// @Description  Ingests an event and enqueues it for delivery.
+// @Description  Ingests an event and enqueues it for delivery. Retrying the same payload with the same tenant and key returns the original event ID. A different payload with that key returns 409.
 // @Tags         events
 // @Accept       json
 // @Produce      json
@@ -72,9 +74,11 @@ func (h *EventsHandler) Register(mux *http.ServeMux) {
 // @Param        Idempotency-Key header string true "Client-generated idempotency key"
 // @Param        event body createEventRequest true "Event payload"
 // @Success      202  {object}  map[string]interface{}
+// @Success      200  {object}  map[string]interface{}
 // @Failure      401  {object}  map[string]string
 // @Failure      400  {object}  map[string]string
 // @Failure      413  {object}  map[string]string
+// @Failure      409  {object}  map[string]string
 // @Failure      500  {object}  map[string]string
 // @Router       /v1/events [post]
 func (h *EventsHandler) create(w http.ResponseWriter, r *http.Request) {
@@ -182,8 +186,18 @@ func (h *EventsHandler) create(w http.ResponseWriter, r *http.Request) {
 	result, err := h.collection.InsertOne(ctx, doc)
 	if err != nil {
 		if mongo.IsDuplicateKeyError(err) {
+			id, same, lookupErr := h.matchExistingEvent(ctx, tid, key, req)
+			if lookupErr != nil {
+				writeEventJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to retrieve existing event"})
+				return
+			}
+			if !same {
+				writeEventJSON(w, http.StatusConflict, map[string]any{"error": "idempotency key was used with a different event payload"})
+				return
+			}
 			writeEventJSON(w, http.StatusOK, map[string]any{
 				"status":          "already_accepted",
+				"event_id":        id.Hex(),
 				"idempotency_key": key,
 			})
 			return
@@ -224,6 +238,34 @@ func (h *EventsHandler) create(w http.ResponseWriter, r *http.Request) {
 		"event_id":        result.InsertedID,
 		"idempotency_key": key,
 	})
+}
+
+func (h *EventsHandler) matchExistingEvent(ctx context.Context, tid tenant.TenantID, key string, req createEventRequest) (bson.ObjectID, bool, error) {
+	raw, err := h.collection.FindOne(ctx, bson.M{"tenant_id": string(tid), "idempotency_key": key}).Raw()
+	if err != nil {
+		return bson.NilObjectID, false, err
+	}
+	var existing struct {
+		ID        bson.ObjectID  `bson:"_id"`
+		Source    string         `bson:"source"`
+		EventType string         `bson:"event_type"`
+		Data      map[string]any `bson:"data"`
+	}
+	decoder := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(raw)))
+	decoder.DefaultDocumentM()
+	if err := decoder.Decode(&existing); err != nil {
+		return bson.NilObjectID, false, err
+	}
+	// Convert BSON documents and arrays back to JSON values before comparing.
+	data, err := json.Marshal(existing.Data)
+	if err != nil {
+		return bson.NilObjectID, false, err
+	}
+	var normalized map[string]any
+	if err := json.Unmarshal(data, &normalized); err != nil {
+		return bson.NilObjectID, false, err
+	}
+	return existing.ID, existing.Source == req.Source && existing.EventType == req.EventType && reflect.DeepEqual(normalized, req.Data), nil
 }
 
 func writeEventJSON(w http.ResponseWriter, status int, body any) {
