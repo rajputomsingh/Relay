@@ -9,9 +9,9 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: write
   issues: write
-
+  
 jobs:
   welcome:
     name: Welcome first-time contributor
@@ -23,6 +23,7 @@ jobs:
         id: history
         uses: actions/github-script@v9
         with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const pr = context.payload.pull_request;
             const { owner, repo } = context.repo;
