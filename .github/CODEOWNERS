@@ -1,44 +1,105 @@
 # CODEOWNERS - review routing for rajputomsingh/Relay
-# See CONTRIBUTING.md → "Access and roles" for how this list grows.
-# Default: every path requires review from the maintainer.
+# See CONTRIBUTING.md → "Access and roles".
+#
+# Policy:
+# - Every path requires maintainer review by default.
+# - Trusted reviewers are added only after 3+ merged PRs
+#   in the same area.
+# - Listing multiple owners means any listed owner can review.
+# - CODEOWNERS does not grant repository write access.
 
-# Default reviewer for everything
-*                                   @rajputomsingh
+# Default reviewer for every file
+*                                       @rajputomsingh
 
-# Backend: delivery engine, workers, persistence, handlers
-/internal/delivery/                 @rajputomsingh
-/internal/handlers/                 @rajputomsingh
-/internal/database/                 @rajputomsingh
-/internal/security/                 @rajputomsingh
-/internal/reconciler/               @rajputomsingh
-/internal/lifecycle/                @rajputomsingh
-/internal/endpoints/                @rajputomsingh
 
-# Config and CLI - @IG-ABHINAV shipped worker config (#103) and .env support (#104)
-/internal/config/                   @IG-ABHINAV @rajputomsingh
-/cmd/relay/                         @IG-ABHINAV @rajputomsingh
+# ─────────────────────────────────────────────────────────────
+# Application entry points and commands
+# ─────────────────────────────────────────────────────────────
 
-# Node.js SDK - @IG-ABHINAV shipped typed errors (#105)
-/sdk-node/                          @IG-ABHINAV @rajputomsingh
+/cmd/relay/                             @rajputomsingh
+/cmd/relay-admin/                       @rajputomsingh
 
-# Go SDK
-/sdk-go/                            @rajputomsingh
+# CLI: @sinbumu shipped three CLI contributions (#154, #156, #161)
+/cmd/relay-cli/                         @sinbumu @rajputomsingh
 
-# API contract - generated but authoritative
-/docs/docs.go                       @rajputomsingh
-/docs/swagger.json                  @rajputomsingh
-/docs/swagger.yaml                  @rajputomsingh
 
-# Docs and project meta
-/docs/                              @rajputomsingh
-/README.md                          @rajputomsingh
-/CONTRIBUTING.md                    @rajputomsingh
-/CONTRIBUTORS.md                    @rajputomsingh
-/SECURITY.md                        @rajputomsingh
+# ─────────────────────────────────────────────────────────────
+# Core backend
+# ─────────────────────────────────────────────────────────────
 
-# CI / infra / build
-/.github/                           @rajputomsingh
-/Makefile                           @rajputomsingh
-/docker-compose.yml                 @rajputomsingh
-/docker-compose.monitoring.yml      @rajputomsingh
-/Dockerfile                         @rajputomsingh
+/internal/auth/                         @rajputomsingh
+/internal/config/                       @rajputomsingh
+/internal/database/                     @rajputomsingh
+/internal/delivery/                     @rajputomsingh
+/internal/endpoints/                    @rajputomsingh
+/internal/handlers/                     @rajputomsingh
+/internal/lifecycle/                    @rajputomsingh
+/internal/reconciler/                   @rajputomsingh
+/internal/security/                     @rajputomsingh
+/internal/tenant/                       @rajputomsingh
+
+
+# ─────────────────────────────────────────────────────────────
+# SDKs
+# ─────────────────────────────────────────────────────────────
+
+/sdk-go/                                @rajputomsingh
+/sdk-node/                              @rajputomsingh
+/sdk-python/                            @rajputomsingh
+
+
+# ─────────────────────────────────────────────────────────────
+# Benchmarking and examples
+# ─────────────────────────────────────────────────────────────
+
+/bench/                                 @rajputomsingh
+/examples/                              @rajputomsingh
+
+
+# ─────────────────────────────────────────────────────────────
+# API contract and documentation
+# ─────────────────────────────────────────────────────────────
+
+/docs/                                  @rajputomsingh
+/README.md                              @rajputomsingh
+/CONTRIBUTING.md                        @rajputomsingh
+/CONTRIBUTORS.md                        @rajputomsingh
+/SECURITY.md                            @rajputomsingh
+/CODE_OF_CONDUCT.md                     @rajputomsingh
+
+
+# Generated API contract files
+/docs/docs.go                           @rajputomsingh
+/docs/swagger.json                      @rajputomsingh
+/docs/swagger.yaml                      @rajputomsingh
+
+
+# ─────────────────────────────────────────────────────────────
+# CI, automation and repository governance
+# ─────────────────────────────────────────────────────────────
+
+/.github/                               @rajputomsingh
+
+
+# ─────────────────────────────────────────────────────────────
+# Infrastructure, deployment and build configuration
+# ─────────────────────────────────────────────────────────────
+
+/Dockerfile                             @rajputomsingh
+/Makefile                               @rajputomsingh
+/docker-compose.yml                     @rajputomsingh
+/docker-compose.monitoring.yml          @rajputomsingh
+/.env.example                           @rajputomsingh
+/.golangci.yml                          @rajputomsingh
+/go.mod                                 @rajputomsingh
+/go.sum                                 @rajputomsingh
+/grafana-dashboard.json                 @rajputomsingh
+/grafana-datasource.yml                 @rajputomsingh
+/prometheus.yml                         @rajputomsingh
+
+
+# ─────────────────────────────────────────────────────────────
+# Project assets
+# ─────────────────────────────────────────────────────────────
+
+/assets/                                @rajputomsingh
