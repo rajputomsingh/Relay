@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,7 +31,8 @@ type fakeEndpointsStore struct {
 
 	// lastUpdate captures the most recent Update payload so tests can
 	// assert on pointer fields (e.g. that Enabled arrived non-nil).
-	lastUpdate endpoints.Update
+	lastUpdate     endpoints.Update
+	validateUpdate bool
 
 	err error
 }
@@ -70,6 +72,13 @@ func (f *fakeEndpointsStore) Update(_ context.Context, tenantID string, id bson.
 	f.lastUpdate = u
 	if f.err != nil {
 		return endpoints.Endpoint{}, f.err
+	}
+	if f.validateUpdate {
+		ep := f.getItem
+		if err := u.Apply(&ep); err != nil {
+			return endpoints.Endpoint{}, err
+		}
+		return ep, nil
 	}
 	ep := f.updated
 	if ep.ID == bson.NilObjectID {
@@ -280,6 +289,41 @@ func TestEndpointsUpdate(t *testing.T) {
 	)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestEndpointsUpdateErrors(t *testing.T) {
+	id := bson.NewObjectID()
+	valid := endpoints.Endpoint{ID: id, Name: "billing", URL: "https://example.com/hook", MaxAttempts: 5}
+	for _, tc := range []struct {
+		name    string
+		body    string
+		store   *fakeEndpointsStore
+		status  int
+		message string
+	}{
+		{"invalid attempts", `{"max_attempts":0}`, &fakeEndpointsStore{getItem: valid, validateUpdate: true}, http.StatusBadRequest, "max_attempts must be between 1 and 20"},
+		{"invalid URL", `{"url":"file:///tmp/hook"}`, &fakeEndpointsStore{getItem: valid, validateUpdate: true}, http.StatusBadRequest, "endpoint URL must be an absolute HTTP(S) URL without user information"},
+		{"wrapped validation", `{"name":"new"}`, &fakeEndpointsStore{err: fmt.Errorf("update endpoint: %w", endpoints.ValidationError("endpoint name is required"))}, http.StatusBadRequest, "endpoint name is required"},
+		{"storage failure", `{"name":"new"}`, &fakeEndpointsStore{err: errors.New("mongodb internal: secret URI")}, http.StatusServiceUnavailable, "endpoint update temporarily unavailable"},
+		{"not found", `{"name":"new"}`, &fakeEndpointsStore{err: endpoints.ErrNotFound}, http.StatusNotFound, "endpoint not found"},
+		{"name conflict", `{"name":"new"}`, &fakeEndpointsStore{err: endpoints.ErrNameConflict}, http.StatusConflict, "endpoint name already exists"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := performEndpointRequest(newEndpointsTestMux(tc.store), http.MethodPatch, "/v1/endpoints/"+id.Hex(), tc.body, testAPIKey)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+			}
+			var response struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(response.Error, tc.message) || strings.Contains(response.Error, "secret URI") {
+				t.Fatalf("unexpected error response %q", response.Error)
+			}
+		})
 	}
 }
 

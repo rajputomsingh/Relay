@@ -147,7 +147,7 @@ func newEventsListCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&status, "status", "", "Filter by delivery_status (pending|processing|delivered|failed|disabled)")
+	cmd.Flags().StringVar(&status, "status", "", "Filter by delivery_status (pending|processing|delivered|failed|disabled|no_destination)")
 	cmd.Flags().IntVar(&limit, "limit", 0, "Max events to return (1-100, default 50)")
 	cmd.Flags().StringVar(&cursor, "cursor", "", "Pagination cursor from a previous response")
 	return cmd
