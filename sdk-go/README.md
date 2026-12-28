@@ -256,6 +256,71 @@ resp, err := client.SendEvent(ctx, event, "")
 
 **Important:** Idempotency protects event ingestion according to Relay's server-side implementation. It does not automatically guarantee that every downstream consumer is idempotent.
 
+## Webhook Signatures
+
+When an endpoint has a signing secret, Relay signs each delivery with HMAC-SHA256 over `<timestamp>.<body>`. Use `VerifyWebhookSignature` to check the signature and reject requests whose timestamp is outside the freshness window.
+
+```go
+package main
+
+import (
+    "io"
+    "log"
+    "net/http"
+    "os"
+    "time"
+
+    relay "github.com/rajputomsingh/relay/sdk-go"
+)
+
+// Reject requests signed more than five minutes from the current time.
+const signatureMaxAge = 5 * time.Minute
+
+func webhookHandler(secret string) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        // Read the raw body. Verify it before decoding any JSON.
+        body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+        if err != nil {
+            http.Error(w, "cannot read body", http.StatusBadRequest)
+            return
+        }
+
+        if err := relay.VerifyWebhookSignature(
+            secret,
+            r.Header.Get("X-Relay-Timestamp"),
+            r.Header.Get("X-Relay-Signature"),
+            body,
+            signatureMaxAge,
+        ); err != nil {
+            log.Printf("webhook rejected: %v", err)
+            http.Error(w, "invalid signature", http.StatusUnauthorized)
+            return
+        }
+
+        // The signature is valid and fresh. Process the event here.
+        w.WriteHeader(http.StatusNoContent)
+    }
+}
+
+func main() {
+    secret := os.Getenv("RELAY_WEBHOOK_SIGNING_SECRET")
+    if secret == "" {
+        log.Fatal("RELAY_WEBHOOK_SIGNING_SECRET is required")
+    }
+
+    http.HandleFunc("/webhook", webhookHandler(secret))
+    log.Fatal(http.ListenAndServe(":3000", nil))
+}
+```
+
+`maxAge` is required and has no default. Five minutes is the recommended window and matches the default in the Node.js and Python SDKs. It applies in both directions, so timestamps more than five minutes in the future are rejected too.
+
+**Important:** Pass the raw request body. Parsing and re-serializing the JSON changes the bytes and makes verification fail.
+
+A request can still be replayed inside the window, and Relay may deliver an event more than once. Skip events you have already processed, using the `event_id` in the verified body. The `X-Relay-Event-ID` header carries the same value but is not covered by the signature.
+
+See the [webhook signing protocol](https://github.com/rajputomsingh/Relay/blob/main/docs/webhook-signing.md) for the full specification.
+
 ## Error Handling
 
 The SDK returns a typed `*relay.APIError` for non-2xx responses from the Relay API.

@@ -8,6 +8,10 @@ Every pull request to `main` must pass these three checks:
 - **Go (lint, vet, test)**: checks formatting, runs `go vet` and the linter, and runs the tests with MongoDB.
 - **Node SDK**: installs, typechecks, builds and tests the Node SDK.
 
+## Other checks
+
+- **Python SDK**: runs `ruff check`, `mypy` and `pytest` on Python 3.10 and 3.12, as the jobs "Python SDK (3.10)" and "Python SDK (3.12)". The "Python SDK" check passes only when both pass, so that is the name to add to the ruleset. It becomes required once it has passed on `main`.
+
 ## Where they are set
 
 The required checks are set in one place only: the `main-protection` ruleset (Settings → Rules → Rulesets). Classic branch protection does not list them, so there is a single source of truth.

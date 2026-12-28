@@ -2,7 +2,6 @@
 package endpoints
 
 import (
-	"errors"
 	"net"
 	"net/url"
 	"strings"
@@ -66,6 +65,11 @@ type Endpoint struct {
 	DisabledAt    *time.Time    `bson:"disabled_at,omitempty"     json:"disabled_at,omitempty"`
 }
 
+// ValidationError describes an invalid endpoint field supplied by a caller.
+type ValidationError string
+
+func (e ValidationError) Error() string { return string(e) }
+
 // Validate checks the endpoint's fields before persisting.
 // It does not check uniqueness; that is enforced by the database.
 //
@@ -82,15 +86,15 @@ func (e *Endpoint) Validate() error {
 
 	switch {
 	case e.Name == "":
-		return errors.New("endpoint name is required")
+		return ValidationError("endpoint name is required")
 	case len(e.Name) > 200:
-		return errors.New("endpoint name must be at most 200 characters")
+		return ValidationError("endpoint name must be at most 200 characters")
 	case e.URL == "":
-		return errors.New("endpoint URL is required")
+		return ValidationError("endpoint URL is required")
 	case e.MaxAttempts < 1 || e.MaxAttempts > 20:
-		return errors.New("max_attempts must be between 1 and 20")
+		return ValidationError("max_attempts must be between 1 and 20")
 	case e.RateLimitRPS < 0 || e.RateLimitRPS > 1000:
-		return errors.New(
+		return ValidationError(
 			"rate_limit_rps must be 0 (unlimited) or between 1 and 1000",
 		)
 	}
@@ -99,21 +103,21 @@ func (e *Endpoint) Validate() error {
 	if err != nil || u.Hostname() == "" ||
 		(u.Scheme != "https" && u.Scheme != "http") ||
 		u.User != nil {
-		return errors.New(
+		return ValidationError(
 			"endpoint URL must be an absolute HTTP(S) URL without user information",
 		)
 	}
 
 	if ip := net.ParseIP(u.Hostname()); ip != nil {
 		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-			return errors.New(
+			return ValidationError(
 				"endpoint URL must not target a private, loopback, or link-local address",
 			)
 		}
 	}
 
 	if e.SigningSecret != "" && len(e.SigningSecret) < 32 {
-		return errors.New(
+		return ValidationError(
 			"signing secret must contain at least 32 characters",
 		)
 	}

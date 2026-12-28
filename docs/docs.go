@@ -617,7 +617,7 @@ const docTemplate = `{
                         "ApiKeyAuth": []
                     }
                 ],
-                "description": "Ingests an event and enqueues it for delivery.",
+                "description": "Ingests an event and enqueues it for delivery. Retrying the same payload with the same tenant and key returns the original event ID. A different payload with that key returns 409.",
                 "consumes": [
                     "application/json"
                 ],
@@ -647,6 +647,13 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
                     "202": {
                         "description": "Accepted",
                         "schema": {
@@ -674,6 +681,15 @@ const docTemplate = `{
                     },
                     "413": {
                         "description": "Request Entity Too Large",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {

@@ -1,8 +1,11 @@
+
 name: Welcome
 
+# pull_request_target allows commenting on fork PRs.
+# This workflow only reads PR metadata and never checks out contributor code.
 on:
-  pull_request:
-    types: [opened]
+  pull_request_target:
+    types: [opened, reopened, synchronize]
 
 permissions:
   contents: read
@@ -11,40 +14,80 @@ permissions:
 
 jobs:
   welcome:
-    name: Welcome contributor
+    name: Welcome first-time contributor
     runs-on: ubuntu-latest
     timeout-minutes: 2
 
-    if: >-
-      github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR' ||
-      github.event.pull_request.author_association == 'FIRST_TIMER'
-
     steps:
-      - name: Post welcome comment
+      - name: Check whether contributor has previous merged PRs
+        id: history
         uses: actions/github-script@v9
         with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+
+            const result = await github.rest.search.issuesAndPullRequests({
+              q: `repo:${owner}/${repo} is:pr is:merged author:${pr.user.login}`,
+              per_page: 1
+            });
+
+            const isFirstContribution = result.data.total_count === 0;
+            core.setOutput('first_time', String(isFirstContribution));
+
+      - name: Post welcome comment once
+        if: steps.history.outputs.first_time == 'true'
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+            const marker = '<!-- relay-first-contribution-welcome -->';
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner,
+                repo,
+                issue_number: pr.number,
+                per_page: 100
+              }
+            );
+
+            if (comments.some(comment => comment.body?.includes(marker))) {
+              core.info('Contributor has already received the welcome comment.');
+              return;
+            }
+
             const body = [
-              `Welcome to Relay, @${pr.user.login}! Thanks for your first contribution.`,
+              marker,
+              `Welcome to Relay, @${pr.user.login}! 👋`,
+              '',
+              'Thank you for making your first contribution to Relay.',
+              'We appreciate you taking the time to improve open-source infrastructure.',
               '',
               '**What happens next:**',
               '',
               '- CI checks will run automatically.',
-              '- If a check fails, open its **Details** link, review the logs, and push a fix.',
-              '- A maintainer will review your PR.',
+              '- If a check fails, review the logs and push a fix.',
+              '- A maintainer will review your contribution and provide feedback.',
               '',
               '**Contributor resources:**',
               '',
-              `- [CONTRIBUTING.md](https://github.com/${context.repo.owner}/${context.repo.repo}/blob/main/CONTRIBUTING.md)`,
-              `- [#81 Contributors Wanted](https://github.com/${context.repo.owner}/${context.repo.repo}/issues/81)`,
-              `- [Good first issues](https://github.com/${context.repo.owner}/${context.repo.repo}/labels/good%20first%20issue)`,
+              `- [Contributing guide](https://github.com/${owner}/${repo}/blob/main/CONTRIBUTING.md)`,
+              `- [Open engineering opportunities](https://github.com/${owner}/${repo}/issues/81)`,
+              `- [Good first issues](https://github.com/${owner}/${repo}/labels/good%20first%20issue)`,
               '',
-              'Thanks again for helping make Relay better!'
+              'Thanks for helping build Relay in the open. Looking forward to seeing what you build!'
             ].join('\n');
+
             await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+              owner,
+              repo,
               issue_number: pr.number,
               body
             });
+
+            core.info(`Welcomed first-time contributor: ${pr.user.login}`);
