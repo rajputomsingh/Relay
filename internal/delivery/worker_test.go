@@ -246,11 +246,11 @@ func TestValidateConfig(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestRateLimiterUnlimited(t *testing.T) {
-	rl := newRateLimiter()
+	rl := newLocalRateLimiter()
 	id := bson.NewObjectID()
 
 	for i := 0; i < 1000; i++ {
-		allowed, retryAfter := rl.allow(id, 0)
+		allowed, retryAfter := rl.allow(context.Background(), id, 0)
 		if !allowed || retryAfter != 0 {
 			t.Fatalf("unlimited limiter denied request %d: allowed=%v retryAfter=%v", i, allowed, retryAfter)
 		}
@@ -258,18 +258,18 @@ func TestRateLimiterUnlimited(t *testing.T) {
 }
 
 func TestRateLimiterRespectsRate(t *testing.T) {
-	rl := newRateLimiter()
+	rl := newLocalRateLimiter()
 	id := bson.NewObjectID()
 
 	const rps = 5
 
 	for i := 0; i < rps; i++ {
-		if allowed, _ := rl.allow(id, rps); !allowed {
+		if allowed, _ := rl.allow(context.Background(), id, rps); !allowed {
 			t.Fatalf("request %d within capacity was denied", i)
 		}
 	}
 
-	allowed, retryAfter := rl.allow(id, rps)
+	allowed, retryAfter := rl.allow(context.Background(), id, rps)
 	if allowed {
 		t.Fatal("request beyond capacity was allowed")
 	}
@@ -279,73 +279,73 @@ func TestRateLimiterRespectsRate(t *testing.T) {
 }
 
 func TestRateLimiterRefillsOverTime(t *testing.T) {
-	rl := newRateLimiter()
+	rl := newLocalRateLimiter()
 	id := bson.NewObjectID()
 
 	const rps = 10
 
 	for i := 0; i < rps; i++ {
-		rl.allow(id, rps)
+		rl.allow(context.Background(), id, rps)
 	}
-	if allowed, _ := rl.allow(id, rps); allowed {
+	if allowed, _ := rl.allow(context.Background(), id, rps); allowed {
 		t.Fatal("bucket should be empty")
 	}
 
 	time.Sleep(250 * time.Millisecond)
 
-	if allowed, _ := rl.allow(id, rps); !allowed {
+	if allowed, _ := rl.allow(context.Background(), id, rps); !allowed {
 		t.Fatal("bucket should have refilled at least one token")
 	}
 }
 
 func TestRateLimiterIndependentPerEndpoint(t *testing.T) {
-	rl := newRateLimiter()
+	rl := newLocalRateLimiter()
 	a := bson.NewObjectID()
 	b := bson.NewObjectID()
 
 	for i := 0; i < 3; i++ {
-		rl.allow(a, 3)
+		rl.allow(context.Background(), a, 3)
 	}
-	if allowed, _ := rl.allow(a, 3); allowed {
+	if allowed, _ := rl.allow(context.Background(), a, 3); allowed {
 		t.Fatal("A should be exhausted")
 	}
 
-	if allowed, _ := rl.allow(b, 3); !allowed {
+	if allowed, _ := rl.allow(context.Background(), b, 3); !allowed {
 		t.Fatal("B should have full capacity")
 	}
 }
 
 func TestRateLimiterThrottledEndpointsAndDynamicUpdates(t *testing.T) {
-	rl := newRateLimiter()
+	rl := newLocalRateLimiter()
 	throttledID := bson.NewObjectID()
 	healthyID := bson.NewObjectID()
 
 	// Consume the single token for throttledID (1 RPS) and one of two for healthyID.
-	if allowed, _ := rl.allow(throttledID, 1); !allowed {
+	if allowed, _ := rl.allow(context.Background(), throttledID, 1); !allowed {
 		t.Fatal("initial request for throttledID should be allowed")
 	}
-	if allowed, _ := rl.allow(healthyID, 2); !allowed {
+	if allowed, _ := rl.allow(context.Background(), healthyID, 2); !allowed {
 		t.Fatal("initial request for healthyID should be allowed")
 	}
 
-	throttled := rl.throttledEndpoints()
+	throttled := rl.throttledEndpoints(context.Background())
 	if len(throttled) != 1 || throttled[0] != throttledID {
 		t.Fatalf("throttledEndpoints() = %v; want [%s]", throttled, throttledID.Hex())
 	}
 
 	// Disabling the rate limit (rps=0) immediately clears the bucket.
-	if allowed, retryAfter := rl.allow(throttledID, 0); !allowed || retryAfter != 0 {
+	if allowed, retryAfter := rl.allow(context.Background(), throttledID, 0); !allowed || retryAfter != 0 {
 		t.Fatalf("allow with rps=0 got (%v, %v); want (true, 0)", allowed, retryAfter)
 	}
-	if got := rl.throttledEndpoints(); len(got) != 0 {
+	if got := rl.throttledEndpoints(context.Background()); len(got) != 0 {
 		t.Fatalf("throttledEndpoints() after disabling = %v; want empty", got)
 	}
 
 	// Lowering RPS dynamically constrains the existing bucket.
-	if allowed, _ := rl.allow(healthyID, 1); !allowed {
+	if allowed, _ := rl.allow(context.Background(), healthyID, 1); !allowed {
 		t.Fatal("second request should succeed after clamping capacity")
 	}
-	if allowed, _ := rl.allow(healthyID, 1); allowed {
+	if allowed, _ := rl.allow(context.Background(), healthyID, 1); allowed {
 		t.Fatal("third request should be denied at updated rate=1")
 	}
 }

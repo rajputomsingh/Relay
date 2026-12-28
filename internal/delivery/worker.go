@@ -51,17 +51,16 @@ type Config struct {
 
 // Worker processes deliveries for every enabled endpoint.
 type Worker struct {
-	events      *mongo.Collection
-	endpoints   *mongo.Collection
-	deliveries  *mongo.Collection
-	attempts    *mongo.Collection
-	aggregator  *lifecycle.Aggregator
-	config      Config
-	logger      *slog.Logger
-	client      *http.Client
-	resolver    security.Resolver
-	rateLimiter *rateLimiter
-
+	events                *mongo.Collection
+	endpoints             *mongo.Collection
+	deliveries            *mongo.Collection
+	attempts              *mongo.Collection
+	aggregator            *lifecycle.Aggregator
+	config                Config
+	logger                *slog.Logger
+	client                *http.Client
+	resolver              security.Resolver
+	rateLimiter           rateLimiter
 	healthMu              sync.RWMutex
 	lastProcessedAt       time.Time
 	lastPolledAt          time.Time
@@ -140,7 +139,7 @@ func newWorkerWithResolver(
 		config:      cfg,
 		logger:      logger,
 		resolver:    resolver,
-		rateLimiter: newRateLimiter(),
+		rateLimiter: newLocalRateLimiter(),
 		client: &http.Client{
 			Timeout: cfg.RequestTimeout,
 			Transport: security.NewTransport(security.DestinationOptions{
@@ -308,7 +307,7 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 			},
 		},
 	}
-	if throttled := w.rateLimiter.throttledEndpoints(); len(throttled) > 0 {
+	if throttled := w.rateLimiter.throttledEndpoints(ctx); len(throttled) > 0 {
 		filter["endpoint_id"] = bson.M{"$nin": throttled}
 	}
 
@@ -509,7 +508,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 			return err
 		}
 
-		allowed, retryAfter := w.rateLimiter.allow(c.Endpoint.ID, c.Endpoint.RateLimitRPS)
+		allowed, retryAfter := w.rateLimiter.allow(ctx, c.Endpoint.ID, c.Endpoint.RateLimitRPS)
 		if allowed {
 			claim = c
 			rateLimited = false
