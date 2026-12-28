@@ -1665,3 +1665,136 @@ func TestWorkerIntegrationSSRFBlockedOnClaim(t *testing.T) {
 		t.Fatalf("delivery attempts = %d, want 0", state.Attempts)
 	}
 }
+
+// ---------------------------------------------------------------
+// Cluster rate limiting (MongoDB-backed, shared across instances)
+// ---------------------------------------------------------------
+
+func newClusterIntegrationWorker(
+	db workerIntegrationDB,
+	rateLimitsColl *mongo.Collection,
+) *Worker {
+	return NewWorker(
+		db.events,
+		db.endpoints,
+		db.deliveries,
+		db.attempts,
+		newTestAggregator(db),
+		Config{
+			PollInterval:            50 * time.Millisecond,
+			RequestTimeout:          5 * time.Second,
+			LeaseDuration:           30 * time.Second,
+			Concurrency:             1,
+			AllowPrivateWebhookURLs: true,
+			ClusterRateLimit:        true,
+			RateLimitsCollection:    rateLimitsColl,
+		},
+	)
+}
+
+func TestWorkerIntegrationClusterRateLimitSharedAcrossInstances(t *testing.T) {
+	db := newWorkerIntegrationDB(t)
+
+	const (
+		deliveriesTotal = 20
+		rateLimitRPS    = 5
+		testDuration    = 2 * time.Second
+		maxExpected     = rateLimitRPS*3 + 3
+	)
+
+	var requestCount atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	endpointID := insertWorkerIntegrationEndpointWithRateLimit(
+		t, db.endpoints, server.URL, "", 3, rateLimitRPS,
+	)
+	for i := 0; i < deliveriesTotal; i++ {
+		eventID := insertWorkerIntegrationEvent(t, db.events)
+		insertWorkerIntegrationDelivery(t, db.deliveries, eventID, endpointID, 3)
+	}
+
+	rateLimitsColl := db.events.Database().Collection(rateLimitsCollection)
+
+	workerA := newClusterIntegrationWorker(db, rateLimitsColl)
+	workerB := newClusterIntegrationWorker(db, rateLimitsColl)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testDuration)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, w := range []*Worker{workerA, workerB} {
+		go func(worker *Worker) {
+			defer wg.Done()
+			worker.Run(ctx)
+		}(w)
+	}
+
+	<-ctx.Done()
+	wg.Wait()
+
+	observed := requestCount.Load()
+	if observed > maxExpected {
+		t.Errorf("observed %d requests in %s across 2 instances at %d rps; want at most %d",
+			observed, testDuration, rateLimitRPS, maxExpected)
+	}
+	if observed >= deliveriesTotal {
+		t.Errorf("all %d deliveries completed within %s; cluster rate limit was not enforced",
+			deliveriesTotal, testDuration)
+	}
+}
+
+func TestWorkerIntegrationClusterRateLimitDeferredDoesNotConsumeAttempt(t *testing.T) {
+	db := newWorkerIntegrationDB(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	endpointID := insertWorkerIntegrationEndpointWithRateLimit(
+		t, db.endpoints, server.URL, "", 3, 1,
+	)
+	eventID1 := insertWorkerIntegrationEvent(t, db.events)
+	deliveryID1 := insertWorkerIntegrationDelivery(t, db.deliveries, eventID1, endpointID, 3)
+	eventID2 := insertWorkerIntegrationEvent(t, db.events)
+	deliveryID2 := insertWorkerIntegrationDelivery(t, db.deliveries, eventID2, endpointID, 3)
+
+	rateLimitsColl := db.events.Database().Collection(rateLimitsCollection)
+	worker := newClusterIntegrationWorker(db, rateLimitsColl)
+
+	if err := worker.processOne(context.Background()); err != nil {
+		t.Fatalf("first processOne: %v", err)
+	}
+	state1 := readWorkerDeliveryState(t, db.deliveries, deliveryID1)
+	if state1.Status != StatusDelivered {
+		t.Fatalf("delivery1 status = %q; want delivered", state1.Status)
+	}
+
+	before := readWorkerDeliveryState(t, db.deliveries, deliveryID2)
+	if before.Attempts != 0 {
+		t.Fatalf("delivery2 attempts before deferral = %d; want 0", before.Attempts)
+	}
+
+	_ = worker.processOne(context.Background())
+
+	after := readWorkerDeliveryState(t, db.deliveries, deliveryID2)
+	if after.Status != StatusPending {
+		t.Errorf("delivery2 status = %q; want pending", after.Status)
+	}
+	if after.Attempts != 0 {
+		t.Errorf("delivery2 attempts = %d; want 0", after.Attempts)
+	}
+	// next_attempt_at is set by releaseClaim when a claimed delivery is
+	// deferred. With throttledEndpoints excluding the endpoint from the
+	// claim filter, delivery2 is not claimed in this single-worker
+	// scenario, so next_attempt_at stays nil. The invariant under test is
+	// that the deferred delivery does not consume an attempt, which the
+	// assertion above verifies. The releaseClaim path that sets
+	// next_attempt_at is covered by
+	// TestWorkerIntegrationReleaseClaimDoesNotConsumeAttempt.
+}

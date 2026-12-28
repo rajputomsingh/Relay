@@ -47,6 +47,15 @@ type Config struct {
 	// When false (the default), SSRF protections validate destinations on
 	// claim and block non-public IPs at socket dial time.
 	AllowPrivateWebhookURLs bool
+
+	// ClusterRateLimit enables MongoDB-backed per-endpoint rate limiting
+	// shared across Relay instances. Requires RateLimitsCollection.
+	// When false (the default), rate limiting is process-local.
+	ClusterRateLimit bool
+
+	// RateLimitsCollection is the MongoDB collection used for cluster-wide
+	// rate limiting. Required when ClusterRateLimit is true; ignored otherwise.
+	RateLimitsCollection *mongo.Collection
 }
 
 // Worker processes deliveries for every enabled endpoint.
@@ -130,16 +139,15 @@ func newWorkerWithResolver(
 		resolver = net.DefaultResolver
 	}
 
-	return &Worker{
-		events:      events,
-		endpoints:   endpointsCollection,
-		deliveries:  deliveries,
-		attempts:    attempts,
-		aggregator:  aggregator,
-		config:      cfg,
-		logger:      logger,
-		resolver:    resolver,
-		rateLimiter: newLocalRateLimiter(),
+	worker := &Worker{
+		events:     events,
+		endpoints:  endpointsCollection,
+		deliveries: deliveries,
+		attempts:   attempts,
+		aggregator: aggregator,
+		config:     cfg,
+		logger:     logger,
+		resolver:   resolver,
 		client: &http.Client{
 			Timeout: cfg.RequestTimeout,
 			Transport: security.NewTransport(security.DestinationOptions{
@@ -151,6 +159,18 @@ func newWorkerWithResolver(
 			},
 		},
 	}
+
+	switch {
+	case cfg.ClusterRateLimit && cfg.RateLimitsCollection != nil:
+		worker.rateLimiter = newMongoRateLimiter(cfg.RateLimitsCollection, logger)
+	case cfg.ClusterRateLimit:
+		logger.Error("cluster rate limiting enabled without rate_limits collection; falling back to local limiter")
+		worker.rateLimiter = newLocalRateLimiter()
+	default:
+		worker.rateLimiter = newLocalRateLimiter()
+	}
+
+	return worker
 }
 
 func (w *Worker) validateConfig() error {
@@ -163,6 +183,8 @@ func (w *Worker) validateConfig() error {
 		return errors.New("lease duration must be greater than request timeout")
 	case w.config.Concurrency < 1 || w.config.Concurrency > 32:
 		return errors.New("concurrency must be between 1 and 32")
+	case w.config.ClusterRateLimit && w.config.RateLimitsCollection == nil:
+		return errors.New("cluster rate limiting requires a rate_limits collection")
 	}
 	return nil
 }

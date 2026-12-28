@@ -121,9 +121,9 @@ func main() {
 	endpointsCollection := db.Collection("endpoints")
 	deliveriesCollection := db.Collection("deliveries")
 	attemptsCollection := db.Collection("delivery_attempts")
+	rateLimitsCollection := db.Collection("rate_limits")
 
-	endpointStore := endpoints.NewStoreWithOptions(
-		endpointsCollection,
+	endpointStore := endpoints.NewStoreWithOptions(endpointsCollection,
 		endpoints.StoreOptions{
 			AllowPrivateWebhookURLs: cfg.AllowPrivateWebhookURLs,
 		},
@@ -132,7 +132,7 @@ func main() {
 	// Lifecycle aggregator is the sole writer of events.delivery_status.
 	aggregator := lifecycle.NewAggregator(eventsCollection, deliveriesCollection)
 
-	workerCfg := workerDeliveryConfig(cfg)
+	workerCfg := workerDeliveryConfig(cfg, rateLimitsCollection)
 
 	worker := delivery.NewWorker(
 		eventsCollection,
@@ -297,7 +297,10 @@ func main() {
 
 // workerDeliveryConfig maps environment-backed configuration onto
 // the delivery worker.
-func workerDeliveryConfig(cfg config.Config) delivery.Config {
+func workerDeliveryConfig(
+	cfg config.Config,
+	rateLimitsCollection *mongo.Collection,
+) delivery.Config {
 	return delivery.Config{
 		Logger:                  slog.Default(),
 		Concurrency:             cfg.WorkerConcurrency,
@@ -305,6 +308,8 @@ func workerDeliveryConfig(cfg config.Config) delivery.Config {
 		PollInterval:            time.Duration(cfg.WorkerPollSeconds) * time.Second,
 		LeaseDuration:           30 * time.Second,
 		AllowPrivateWebhookURLs: cfg.AllowPrivateWebhookURLs,
+		ClusterRateLimit:        cfg.ClusterRateLimit,
+		RateLimitsCollection:    rateLimitsCollection,
 	}
 }
 
