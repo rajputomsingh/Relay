@@ -91,13 +91,33 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body inter
 	return req, nil
 }
 
+// waitForRetry waits for d or until ctx is done, whichever comes first.
+// It returns ctx.Err() if the context was cancelled or its deadline expired.
+func waitForRetry(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 // do executes the request, handling retries and decoding the response.
 func (c *Client) do(req *http.Request, v interface{}) error {
 	var lastErr error
+	ctx := req.Context()
 
 	for attempt := 0; attempt <= c.retryConfig.MaxRetries; attempt++ {
-		// We need to re-read the body on retries, so we clone the request
-		clonedReq := req.Clone(req.Context())
+		// Bail out before doing any work if the context is already done.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		// We need to re-read the body on retries, so we clone the request.
+		clonedReq := req.Clone(ctx)
 		if req.GetBody != nil {
 			body, err := req.GetBody()
 			if err != nil {
@@ -109,21 +129,36 @@ func (c *Client) do(req *http.Request, v interface{}) error {
 		resp, err := c.httpClient.Do(clonedReq)
 		if err != nil {
 			lastErr = fmt.Errorf("execute request: %w", err)
-			// Network error, wait and retry
-			time.Sleep(c.retryConfig.backoff(attempt))
+
+			// If the context is done, return immediately — no backoff wait.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+
+			// No sleep after the final attempt.
+			if attempt == c.retryConfig.MaxRetries {
+				break
+			}
+
+			if waitErr := waitForRetry(ctx, c.retryConfig.backoff(attempt)); waitErr != nil {
+				return waitErr
+			}
 			continue
 		}
 
-		// Check if we need to retry based on status code
+		// Check if we need to retry based on status code.
 		if isRetryableStatus(resp.StatusCode) && attempt < c.retryConfig.MaxRetries {
 			// This response is discarded; the HTTP status determines the retry.
 			_ = resp.Body.Close()
 			lastErr = fmt.Errorf("retryable status: %d", resp.StatusCode)
-			time.Sleep(c.retryConfig.backoff(attempt))
+
+			if waitErr := waitForRetry(ctx, c.retryConfig.backoff(attempt)); waitErr != nil {
+				return waitErr
+			}
 			continue
 		}
 
-		// If it's a non-retryable error, or success, process and return
+		// Non-retryable error, or success: process and return.
 		defer func() {
 			// Cleanup must not replace the response status or decoding error.
 			_ = resp.Body.Close()
