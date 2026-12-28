@@ -71,10 +71,11 @@ func newServiceHealthIntegrationWorker(db *mongo.Database) *delivery.Worker {
 		db.Collection("delivery_attempts"),
 		lifecycle.NewAggregator(events, deliveries),
 		delivery.Config{
-			PollInterval:   serviceHealthIntegrationPollInterval,
-			RequestTimeout: 3 * time.Second,
-			LeaseDuration:  30 * time.Second,
-			Concurrency:    1,
+			PollInterval:            serviceHealthIntegrationPollInterval,
+			RequestTimeout:          3 * time.Second,
+			LeaseDuration:           30 * time.Second,
+			Concurrency:             1,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 }

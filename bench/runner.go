@@ -184,11 +184,12 @@ func run(
 		attemptsCol,
 		nil, // benchmarks do not exercise the lifecycle aggregator
 		delivery.Config{
-			PollInterval:   benchmarkPollInterval,
-			RequestTimeout: productionRequestTimeout,
-			LeaseDuration:  productionLeaseDuration,
-			Concurrency:    opts.cfg.Concurrency,
-			Logger:         opts.logger,
+			PollInterval:            benchmarkPollInterval,
+			RequestTimeout:          productionRequestTimeout,
+			LeaseDuration:           productionLeaseDuration,
+			Concurrency:             opts.cfg.Concurrency,
+			Logger:                  opts.logger,
+			AllowPrivateWebhookURLs: true,
 		},
 	)
 

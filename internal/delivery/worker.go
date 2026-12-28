@@ -9,7 +9,9 @@ import (
 	"io"
 	"log/slog"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +41,12 @@ type Config struct {
 	LeaseDuration  time.Duration
 	Concurrency    int
 	Logger         *slog.Logger
+
+	// AllowPrivateWebhookURLs permits delivery to private, loopback, and
+	// link-local destinations (such as localhost in development or tests).
+	// When false (the default), SSRF protections validate destinations on
+	// claim and block non-public IPs at socket dial time.
+	AllowPrivateWebhookURLs bool
 }
 
 // Worker processes deliveries for every enabled endpoint.
@@ -51,6 +59,7 @@ type Worker struct {
 	config      Config
 	logger      *slog.Logger
 	client      *http.Client
+	resolver    security.Resolver
 	rateLimiter *rateLimiter
 
 	healthMu              sync.RWMutex
@@ -94,9 +103,32 @@ func NewWorker(
 	aggregator *lifecycle.Aggregator,
 	cfg Config,
 ) *Worker {
+	return newWorkerWithResolver(
+		events,
+		endpointsCollection,
+		deliveries,
+		attempts,
+		aggregator,
+		cfg,
+		nil,
+	)
+}
+
+func newWorkerWithResolver(
+	events *mongo.Collection,
+	endpointsCollection *mongo.Collection,
+	deliveries *mongo.Collection,
+	attempts *mongo.Collection,
+	aggregator *lifecycle.Aggregator,
+	cfg Config,
+	resolver security.Resolver,
+) *Worker {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if resolver == nil {
+		resolver = net.DefaultResolver
 	}
 
 	return &Worker{
@@ -107,9 +139,14 @@ func NewWorker(
 		aggregator:  aggregator,
 		config:      cfg,
 		logger:      logger,
+		resolver:    resolver,
 		rateLimiter: newRateLimiter(),
 		client: &http.Client{
 			Timeout: cfg.RequestTimeout,
+			Transport: security.NewTransport(security.DestinationOptions{
+				AllowPrivate: cfg.AllowPrivateWebhookURLs,
+				Resolver:     resolver,
+			}),
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -348,7 +385,30 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 		return claimResult{}, mongo.ErrNoDocuments
 	}
 
+	if err := w.validateEndpointURL(ctx, ep.URL); err != nil {
+		w.logger.Warn("delivery blocked by SSRF policy on claim",
+			"delivery_id", delivery.ID.Hex(),
+			"endpoint_id", ep.ID.Hex(),
+			"error_type", fmt.Sprintf("%T", err))
+		if terr := w.recordTerminalFailure(ctx, delivery, "endpoint URL blocked by SSRF policy"); terr != nil {
+			w.logger.Error("failed to mark delivery as failed for blocked endpoint URL", "delivery_id", delivery.ID.Hex(), "error_type", fmt.Sprintf("%T", terr))
+		}
+		return claimResult{}, mongo.ErrNoDocuments
+	}
+
 	return claimResult{Delivery: delivery, Event: event, Endpoint: ep}, nil
+}
+
+func (w *Worker) validateEndpointURL(ctx context.Context, rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	u, err := url.ParseRequestURI(trimmed)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
+		return fmt.Errorf("%w: invalid endpoint URL", security.ErrBlockedDestination)
+	}
+	return security.ValidateDestinationURL(ctx, u, security.DestinationOptions{
+		AllowPrivate: w.config.AllowPrivateWebhookURLs,
+		Resolver:     w.resolver,
+	})
 }
 
 func (w *Worker) failExhaustedLeases(ctx context.Context) error {
@@ -594,8 +654,12 @@ func (w *Worker) processOne(ctx context.Context) error {
 	deliveryDuration.WithLabelValues(delivery.EndpointID.Hex()).Observe(duration)
 
 	if err != nil {
-		attemptErr = err
 		deliveryAttempts.WithLabelValues(delivery.EndpointID.Hex(), "error").Inc()
+		if errors.Is(err, security.ErrBlockedDestination) {
+			attemptErr = security.ErrBlockedDestination
+			return w.recordTerminalFailure(ctx, delivery, "endpoint URL blocked by SSRF policy")
+		}
+		attemptErr = err
 		return w.recordFailure(ctx, delivery, err.Error(), nil)
 	}
 	defer func() {
