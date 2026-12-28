@@ -97,6 +97,9 @@ func collectResult(
 			TransientFailures: opts.cfg.TransientFailures,
 			OutageDuration:    opts.cfg.OutageDuration,
 			Database:          opts.dbName,
+			ClusterRateLimit:  opts.cfg.ClusterRateLimit,
+			RateLimitRPS:      opts.cfg.RateLimitRPS,
+			WorkerInstances:   opts.cfg.WorkerInstances,
 		},
 		Environment: environmentInfo{
 			GoVersion:  runtime.Version(),

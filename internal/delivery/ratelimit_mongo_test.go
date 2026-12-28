@@ -170,3 +170,48 @@ func TestMongoRateLimiterIndependentEndpoints(t *testing.T) {
 		t.Fatal("B should have its own capacity")
 	}
 }
+
+// TestMongoRateLimiterFallsBackToLocalOnMongoError verifies the fail-open
+// contract: when MongoDB is unavailable, allow() falls back to a
+// process-local token bucket and returns a decision without propagating
+// the error.
+func TestMongoRateLimiterFallsBackToLocalOnMongoError(t *testing.T) {
+	uri := os.Getenv("MONGODB_TEST_URI")
+	if uri == "" {
+		t.Skip("set MONGODB_TEST_URI to run MongoDB rate limiter tests")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	if err != nil {
+		t.Fatalf("connect mongo: %v", err)
+	}
+
+	// Disconnect immediately so every operation on the collection fails.
+	if err := client.Disconnect(ctx); err != nil {
+		t.Fatalf("disconnect mongo: %v", err)
+	}
+
+	coll := client.Database("relay_ratelimit_err_test").Collection(rateLimitsCollection)
+	rl := newMongoRateLimiter(coll, nil)
+
+	endpointID := bson.NewObjectID()
+
+	// With MongoDB down, allow() uses the local fallback. rps=1 means the
+	// first call consumes the single token and the second within the same
+	// second is denied.
+	allowed1, _ := rl.allow(context.Background(), endpointID, 1)
+	if !allowed1 {
+		t.Fatal("first allow after Mongo disconnect should be allowed via local fallback")
+	}
+
+	allowed2, retryAfter := rl.allow(context.Background(), endpointID, 1)
+	if allowed2 {
+		t.Fatal("second allow within the same second should be denied via local fallback")
+	}
+	if retryAfter <= 0 {
+		t.Fatalf("retryAfter = %v; want positive", retryAfter)
+	}
+}

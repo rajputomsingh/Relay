@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/delivery"
@@ -41,6 +42,10 @@ type runConfig struct {
 	TransientFailures int           `json:"transient_failures,omitempty"`
 	OutageDuration    time.Duration `json:"outage_duration_ns,omitempty"`
 	Database          string        `json:"database"`
+
+	ClusterRateLimit bool `json:"cluster_rate_limit,omitempty"`
+	RateLimitRPS     int  `json:"rate_limit_rps,omitempty"`
+	WorkerInstances  int  `json:"worker_instances,omitempty"`
 }
 
 type environmentInfo struct {
@@ -74,9 +79,6 @@ type attemptStats struct {
 	Distribution  map[int]int64 `json:"distribution,omitempty"`
 }
 
-// attemptOutcomeRow is one row of the per-attempt-number breakdown.
-// Each row counts how many attempts at that attempt_number ended with
-// the given outcome. An "attempt" is one HTTP request the worker made.
 type attemptOutcomeRow struct {
 	AttemptNumber int   `json:"attempt_number"`
 	Delivered     int64 `json:"delivered"`
@@ -106,9 +108,6 @@ type queueStats struct {
 	RetryGapP50MS       float64 `json:"retry_gap_p50_ms,omitempty"`
 	RetryGapP95MS       float64 `json:"retry_gap_p95_ms,omitempty"`
 
-	// Queue growth samples the pending count once per second for the
-	// duration of the run. Max and percentiles expose how large the
-	// backlog grew; useful for detecting ingestion-above-capacity.
 	QueueGrowthMax int64   `json:"queue_growth_max,omitempty"`
 	QueueGrowthP50 float64 `json:"queue_growth_p50,omitempty"`
 	QueueGrowthP95 float64 `json:"queue_growth_p95,omitempty"`
@@ -148,8 +147,7 @@ const (
 )
 
 // benchmarkPollInterval overrides production polling with a faster
-// value so short benchmark runs actually drain. The worker's own
-// throughput is bounded by this polling rate, not by the worker pool.
+// value so short benchmark runs actually drain.
 const benchmarkPollInterval = 200 * time.Millisecond
 
 // runnerOptions bundles the inputs to run().
@@ -162,7 +160,7 @@ type runnerOptions struct {
 	logger   *slog.Logger
 }
 
-// run drives one full benchmark: start the worker, wait for the
+// run drives one full benchmark: start the worker(s), wait for the
 // backlog to drain, capture results, and shut down.
 func run(
 	ctx context.Context,
@@ -176,22 +174,38 @@ func run(
 	endpointsCol := opts.database.Collection("endpoints")
 	deliveriesCol := opts.database.Collection("deliveries")
 	attemptsCol := opts.database.Collection("delivery_attempts")
+	rateLimitsCol := opts.database.Collection("rate_limits")
 
-	worker := delivery.NewWorker(
-		eventsCol,
-		endpointsCol,
-		deliveriesCol,
-		attemptsCol,
-		nil, // benchmarks do not exercise the lifecycle aggregator
-		delivery.Config{
-			PollInterval:            benchmarkPollInterval,
-			RequestTimeout:          productionRequestTimeout,
-			LeaseDuration:           productionLeaseDuration,
-			Concurrency:             opts.cfg.Concurrency,
-			Logger:                  opts.logger,
-			AllowPrivateWebhookURLs: true,
-		},
-	)
+	workerCfg := delivery.Config{
+		PollInterval:            benchmarkPollInterval,
+		RequestTimeout:          productionRequestTimeout,
+		LeaseDuration:           productionLeaseDuration,
+		Concurrency:             opts.cfg.Concurrency,
+		Logger:                  opts.logger,
+		AllowPrivateWebhookURLs: true,
+	}
+
+	if opts.cfg.ClusterRateLimit && opts.cfg.RateLimitRPS > 0 {
+		workerCfg.ClusterRateLimit = true
+		workerCfg.RateLimitsCollection = rateLimitsCol
+	}
+
+	instances := opts.cfg.WorkerInstances
+	if instances < 1 {
+		instances = 1
+	}
+
+	workers := make([]*delivery.Worker, instances)
+	for i := range workers {
+		workers[i] = delivery.NewWorker(
+			eventsCol,
+			endpointsCol,
+			deliveriesCol,
+			attemptsCol,
+			nil, // benchmarks do not exercise the lifecycle aggregator
+			workerCfg,
+		)
+	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -199,20 +213,24 @@ func run(
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
-		worker.Run(runCtx)
+		var wg sync.WaitGroup
+		wg.Add(len(workers))
+		for _, w := range workers {
+			go func(worker *delivery.Worker) {
+				defer wg.Done()
+				worker.Run(runCtx)
+			}(w)
+		}
+		wg.Wait()
 	}()
 
 	startedAt := time.Now().UTC()
 
-	// Poll progress until all deliveries reach a terminal state or
-	// the drain timeout fires.
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
 	drainDeadline := time.Now().Add(opts.cfg.DrainTimeout)
 
-	// pendingSamples records the pending count once per second for the
-	// duration of the run. Used to compute queue growth statistics.
 	pendingSamples := make([]int64, 0, 64)
 
 	for {
