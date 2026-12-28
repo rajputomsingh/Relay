@@ -32,6 +32,12 @@ type Config struct {
 	// Default false.
 	AllowPrivateWebhookURLs bool
 
+	// ClusterRateLimit enables MongoDB-backed per-endpoint rate limiting
+	// shared across Relay instances. When false (default), rate limiting
+	// is process-local: each instance enforces the configured rate
+	// independently, so N instances can reach N times the limit.
+	ClusterRateLimit bool
+
 	// LegacyTenantIDValue is the explicit tenant mapping for the legacy
 	// RELAY_API_KEY. Required when RELAY_API_KEY is set.
 	LegacyTenantIDValue string
@@ -113,6 +119,18 @@ func loadWithResolver(resolver security.Resolver) (Config, error) {
 		)
 	}
 	cfg.AllowPrivateWebhookURLs = allowPrivate
+
+	// Cluster-wide rate limiting is disabled by default: each Relay
+	// instance enforces the per-endpoint rate independently.
+	clusterRateLimit, err := strconv.ParseBool(
+		getEnv("RELAY_CLUSTER_RATE_LIMIT", "false"),
+	)
+	if err != nil {
+		return Config{}, errors.New(
+			"RELAY_CLUSTER_RATE_LIMIT must be true or false",
+		)
+	}
+	cfg.ClusterRateLimit = clusterRateLimit
 
 	// Destination URL validation.
 	if cfg.WebhookURL != "" {

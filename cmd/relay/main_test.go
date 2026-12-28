@@ -228,7 +228,7 @@ func TestWorkerDeliveryConfigProducesValidWorkerConfig(t *testing.T) {
 				WorkerPollSeconds: tt.pollSeconds,
 				WorkerConcurrency: tt.concurrency,
 			}
-			got := workerDeliveryConfig(cfg)
+			got := workerDeliveryConfig(cfg, nil)
 			if got.PollInterval != tt.wantInterval {
 				t.Errorf("PollInterval = %v, want %v", got.PollInterval, tt.wantInterval)
 			}
