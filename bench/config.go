@@ -95,6 +95,19 @@ type Config struct {
 	// ConcurrencyLevels controls which concurrency values the matrix
 	// runner exercises. Ignored when Matrix is false.
 	ConcurrencyLevels []int
+
+	// ClusterRateLimit enables MongoDB-backed cluster rate limiting for
+	// the benchmark's worker instances. Requires RateLimitRPS > 0.
+	ClusterRateLimit bool
+
+	// RateLimitRPS is the per-endpoint rate_limit_rps applied to the
+	// seeded endpoint. 0 means unlimited (no rate limit).
+	RateLimitRPS int
+
+	// WorkerInstances is the number of delivery.Worker instances the
+	// benchmark spawns. Each worker processes the shared delivery queue
+	// with its own concurrency pool. Default 1.
+	WorkerInstances int
 }
 
 // ErrUsage is returned when the CLI arguments are invalid.
@@ -121,6 +134,9 @@ func parseFlags(args []string) (Config, error) {
 		quiet             bool
 		matrix            bool
 		concurrencyList   string
+		clusterRateLimit  bool
+		rateLimitRPS      int
+		workerInstances   int
 	)
 
 	fs.IntVar(&concurrency, "concurrency", 4,
@@ -153,6 +169,12 @@ func parseFlags(args []string) (Config, error) {
 		"run every behavior across every concurrency level")
 	fs.StringVar(&concurrencyList, "concurrency-levels", "1,4,8,16",
 		"comma-separated concurrency levels for --matrix")
+	fs.BoolVar(&clusterRateLimit, "cluster-rate-limit", false,
+		"enable MongoDB-backed cluster rate limiting")
+	fs.IntVar(&rateLimitRPS, "rate-limit-rps", 0,
+		"per-endpoint rate_limit_rps applied to the seeded endpoint (0 = unlimited)")
+	fs.IntVar(&workerInstances, "worker-instances", 1,
+		"number of delivery.Worker instances sharing the queue (1 = single instance)")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", ErrUsage, err)
@@ -174,6 +196,9 @@ func parseFlags(args []string) (Config, error) {
 		Quiet:             quiet,
 		Matrix:            matrix,
 		ConcurrencyLevels: parseConcurrencyLevels(concurrencyList),
+		ClusterRateLimit:  clusterRateLimit,
+		RateLimitRPS:      rateLimitRPS,
+		WorkerInstances:   workerInstances,
 	}
 
 	if cfg.MongoURI == "" {
@@ -221,6 +246,10 @@ func (c Config) validate() error {
 		)
 	case c.WarmupDeliveries < 0:
 		return fmt.Errorf("%w: warmup must not be negative", ErrUsage)
+	case c.RateLimitRPS < 0:
+		return fmt.Errorf("%w: rate-limit-rps must not be negative", ErrUsage)
+	case c.WorkerInstances < 1:
+		return fmt.Errorf("%w: worker-instances must be at least 1", ErrUsage)
 	}
 
 	if !isValidBehavior(c.Behavior) {
@@ -242,6 +271,13 @@ func (c Config) validate() error {
 	if c.Matrix && len(c.ConcurrencyLevels) == 0 {
 		return fmt.Errorf(
 			"%w: --matrix requires at least one valid concurrency level",
+			ErrUsage,
+		)
+	}
+
+	if c.ClusterRateLimit && c.RateLimitRPS <= 0 {
+		return fmt.Errorf(
+			"%w: --cluster-rate-limit requires --rate-limit-rps > 0",
 			ErrUsage,
 		)
 	}
