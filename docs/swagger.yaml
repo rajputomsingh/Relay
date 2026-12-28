@@ -650,7 +650,7 @@ paths:
     post:
       consumes:
       - application/json
-      description: Ingests an event and enqueues it for delivery.
+      description: Ingests an event and enqueues it for delivery. Retrying the same payload with the same tenant and key returns the original event ID. A different payload with that key returns 409.
       parameters:
       - description: Client-generated idempotency key
         in: header
@@ -666,6 +666,11 @@ paths:
       produces:
       - application/json
       responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
         "202":
           description: Accepted
           schema:
@@ -685,6 +690,12 @@ paths:
             type: object
         "413":
           description: Request Entity Too Large
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "409":
+          description: Conflict
           schema:
             additionalProperties:
               type: string
