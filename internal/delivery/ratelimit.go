@@ -1,6 +1,7 @@
 package delivery
 
 import (
+	"context"
 	"math"
 	"sync"
 	"time"
@@ -8,15 +9,31 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// rateLimiter tracks per-endpoint request rates using token buckets.
-// Buckets are created lazily and never removed unless an endpoint's
-// limit is disabled — the number of endpoints is operator-controlled
-// and small.
+// rateLimiter gates per-endpoint delivery throughput.
+//
+// Implementations must be safe for concurrent use. allow reports
+// whether one request to the given endpoint may proceed now; when
+// denied, the second return value is the estimated duration until
+// at least one token is available. rps <= 0 means unlimited.
+//
+// throttledEndpoints returns the IDs of endpoints whose buckets
+// currently have less than one token available. Calling this before
+// claiming prevents spin-claiming rate-limited deliveries and avoids
+// starving other endpoints.
+type rateLimiter interface {
+	allow(ctx context.Context, endpointID bson.ObjectID, rps int) (bool, time.Duration)
+	throttledEndpoints(ctx context.Context) []bson.ObjectID
+}
+
+// localRateLimiter tracks per-endpoint request rates using in-process
+// token buckets. Buckets are created lazily and never removed unless
+// an endpoint's limit is disabled — the number of endpoints is
+// operator-controlled and small.
 //
 // Capacity equals the configured rate, allowing one-second bursts.
 // Long-run throughput is bounded by the configured rate per Relay
-// instance.
-type rateLimiter struct {
+// instance. Use mongoRateLimiter when running multiple Relay replicas.
+type localRateLimiter struct {
 	mu      sync.Mutex
 	buckets map[bson.ObjectID]*tokenBucket
 }
@@ -28,8 +45,8 @@ type tokenBucket struct {
 	last     time.Time
 }
 
-func newRateLimiter() *rateLimiter {
-	return &rateLimiter{
+func newLocalRateLimiter() *localRateLimiter {
+	return &localRateLimiter{
 		buckets: make(map[bson.ObjectID]*tokenBucket),
 	}
 }
@@ -37,7 +54,8 @@ func newRateLimiter() *rateLimiter {
 // allow reports whether one request to the given endpoint may proceed
 // now. rps <= 0 means unlimited. When denied, the second return value
 // is the estimated duration until at least one token is available.
-func (r *rateLimiter) allow(
+func (r *localRateLimiter) allow(
+	ctx context.Context,
 	endpointID bson.ObjectID,
 	rps int,
 ) (bool, time.Duration) {
@@ -91,10 +109,8 @@ func (r *rateLimiter) allow(
 }
 
 // throttledEndpoints returns the IDs of endpoints whose buckets
-// currently have less than one token available. Calling this before
-// claiming prevents spin-claiming rate-limited deliveries and avoids
-// starving other endpoints.
-func (r *rateLimiter) throttledEndpoints() []bson.ObjectID {
+// currently have less than one token available.
+func (r *localRateLimiter) throttledEndpoints(ctx context.Context) []bson.ObjectID {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
