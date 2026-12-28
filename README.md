@@ -1,44 +1,18 @@
-# Relay
-
 <p align="center">
   <img src="https://github.com/user-attachments/assets/099d8010-9f89-4536-b7b1-392d1667be3c" width="110" height="110" alt="Relay logo" />
 </p>
 
 <p align="center">
-  <strong>Relay</strong>
+  <strong>Reliable webhook delivery infrastructure, built in Go.</strong>
   <br />
-  Reliable webhook delivery infrastructure, built with Go.
+  <sub>Event ingestion · Concurrent delivery · Automatic retries · Failure recovery · Observability</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/rajputomsingh/relay/actions"><img src="https://img.shields.io/badge/CI-GitHub_Actions-blue?logo=githubactions&logoColor=white" alt="CI" /></a>
-  <a href="https://goreportcard.com/report/github.com/rajputomsingh/relay"><img src="https://goreportcard.com/badge/github.com/rajputomsingh/relay" alt="Go Report Card" /></a>
-  <a href="https://github.com/rajputomsingh/relay/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="Apache 2.0 License" /></a>
-  <a href="https://github.com/rajputomsingh/relay/issues"><img src="https://img.shields.io/github/issues/rajputomsingh/relay" alt="Issues" /></a>
-  <a href="https://github.com/rajputomsingh/relay"><img src="https://img.shields.io/github/stars/rajputomsingh/relay" alt="GitHub Stars" /></a>
-  <a href="https://github.com/rajputomsingh/relay/discussions"><img src="https://img.shields.io/github/discussions/rajputomsingh/relay" alt="Discussions" /></a>
+  <img width="1501" height="292" alt="techStack" src="assets/techStackdock.png" />
 </p>
 
-<p align="center">
-  <a href="https://github.com/rajputomsingh/relay/tree/main/sdk-go">
-    <img src="https://img.shields.io/badge/Go_SDK-Available-00ADD8?logo=go&logoColor=white" alt="Go SDK" />
-  </a>
-  <a href="https://github.com/rajputomsingh/relay/tree/main/sdk-node">
-    <img src="https://img.shields.io/badge/Node.js_SDK-Available-339933?logo=nodedotjs&logoColor=white" alt="Node.js SDK" />
-  </a>
-  <a href="https://github.com/rajputomsingh/relay/tree/main/sdk-python">
-    <img src="https://img.shields.io/badge/Python_SDK-Available-3776AB?logo=python&logoColor=white" alt="Python SDK" />
-  </a>
-</p>
-
-<p align="center">
-  <a href="https://github.com/rajputomsingh/relay/releases/latest">
-    <img src="https://img.shields.io/github/v/release/rajputomsingh/relay?style=flat-square&label=latest%20release" alt="Latest Release" />
-  </a>
-  <a href="https://github.com/rajputomsingh/relay/releases/latest">
-    <img src="https://img.shields.io/badge/relay--cli-v1.4.0-00ADD8?style=flat-square&logo=go&logoColor=white" alt="relay-cli" />
-  </a>
-</p>
+## What is Relay?
 
 Relay is a self-hosted webhook delivery service written in Go, with MongoDB as its persistence layer. It accepts events over HTTP and delivers them asynchronously to registered endpoints.
 
@@ -46,19 +20,31 @@ Webhook delivery becomes difficult when receiving services go offline, requests 
 
 ## Features
 
-Relay supports event ingestion, idempotency, concurrent delivery workers, automatic retries, delivery tracking, and event replay. It uses expiring leases and fencing to recover work left behind by failed workers. Outgoing webhooks can also be signed using HMAC-SHA256.
+Relay provides the core infrastructure for reliable asynchronous webhook delivery:
 
-The project includes Prometheus metrics, Grafana dashboards, Docker deployment support, official SDKs for Go, Node.js, and Python, and `relay-cli` for local development.
+- **Event ingestion & idempotency** - Accept events over HTTP and prevent duplicate event creation.
+- **Concurrent delivery workers** - Process deliveries asynchronously across registered endpoints.
+- **Automatic retries** - Recover from transient failures using exponential backoff and jitter.
+- **Lease-based recovery** - Use expiring leases and fencing to recover abandoned work and prevent stale workers from overwriting newer state.
+- **Delivery tracking & replay** - Inspect delivery outcomes and replay failed events.
+- **HMAC-SHA256 signing** - Sign outgoing webhook requests for receiver-side verification.
+
+### Developer Experience & Observability
+
+- **Prometheus metrics** and Grafana dashboards for operational visibility.
+- **Docker support** for deployment.
+- **SDKs** for Go, Node.js, and Python.
+- **`relay-cli`** for event submission, endpoint management, and local development.
 
 ## Architecture
 
 <p align="center">
-  <img src="assets/architecture.png" width="100%" alt="Relay system architecture" />
+  <img width="1384" height="796" alt="Relay system architecture" src="assets/architecture.png" />
 </p>
 
-Relay separates the API that accepts events from the workers responsible for delivering them. When an application submits an event, Relay validates the request, checks its idempotency key, and stores the event in MongoDB along with delivery records for matching endpoints.
+Relay separates event ingestion from asynchronous delivery. When an application submits an event, the API validates the request, checks its idempotency key, and persists the event in MongoDB alongside delivery records for matching endpoints.
 
-Background workers claim pending deliveries and send HTTP requests. Each attempt is recorded, and unsuccessful deliveries are scheduled for retry when appropriate. If a worker crashes before completing its work, the lease eventually expires and another worker can reclaim the delivery.
+Background workers claim pending deliveries using leases and send HTTP requests to the registered endpoints. Each delivery attempt and its outcome are recorded, while unsuccessful deliveries are scheduled for retry when appropriate. If a worker crashes before completing a delivery, its lease eventually expires, allowing another worker to reclaim the work.
 
 ## Getting Started
 
@@ -85,7 +71,7 @@ PORT=8080
 MONGODB_URI=mongodb://localhost:27017
 MONGODB_DATABASE=relay
 
-# Tenant API authentication
+# Legacy tenant API authentication
 RELAY_API_KEY=your-tenant-api-key
 RELAY_LEGACY_TENANT_ID=your-legacy-tenant-id
 
@@ -93,7 +79,7 @@ RELAY_LEGACY_TENANT_ID=your-legacy-tenant-id
 RELAY_METRICS_API_KEY=your-separate-operator-metrics-key
 ```
 
-Relay separates tenant API authentication from operator-only metrics authentication. Requests to tenant API routes use `RELAY_API_KEY`, which is associated with `RELAY_LEGACY_TENANT_ID`. The `/metrics` endpoint uses the separate `RELAY_METRICS_API_KEY` credential.
+Relay separates tenant API authentication from operator-only metrics authentication. Tenant API routes accept either the configured legacy API key or a MongoDB-backed tenant API key. The legacy `RELAY_API_KEY` is associated with `RELAY_LEGACY_TENANT_ID`. The `/metrics` endpoint uses the separate `RELAY_METRICS_API_KEY` credential.
 
 Both API keys must contain at least 32 characters. Do not reuse the tenant API key for Prometheus or expose the operator metrics key to application clients. See the [deployment guide](docs/deployment.md) for production configuration and secret rotation.
 
@@ -215,13 +201,15 @@ except requests.exceptions.RequestException as exc:
     print(f"Request failed: {exc}")
 ```
 
-A newly accepted event returns **HTTP 202** with a JSON body containing `status: "accepted"`, `event_id`, and `idempotency_key`. Repeating a submission with the same idempotency key returns **HTTP 200** with `status: "already_accepted"`, preventing duplicate ingestion. Client errors (4xx) generally indicate a request or authentication problem; server errors (5xx) indicate that Relay could not complete processing. If a request times out or the connection drops, retry with the **same** idempotency key so the event is not ingested twice.
+A newly accepted event returns **HTTP 202** with a JSON body containing `status: "accepted"`, `event_id`, and `idempotency_key`. Repeating a submission with the same idempotency key returns **HTTP 200** with `status: "already_accepted"`, preventing duplicate ingestion.
+
+Client errors (4xx) generally indicate a request or authentication problem; server errors (5xx) indicate that Relay could not complete processing. If a request times out or the connection drops, retry with the **same** idempotency key so the event is not ingested twice.
 
 ## SDKs
 
 Relay has official SDKs for Go, Node.js/TypeScript, and Python. Each client provides an interface for submitting events without having to construct HTTP requests manually.
 
-**Go**
+### Go
 
 ```bash
 go get github.com/rajputomsingh/relay-go
@@ -241,7 +229,7 @@ resp, err := client.SendEvent(
 )
 ```
 
-**Node.js / TypeScript**
+### Node.js / TypeScript
 
 ```bash
 npm install @rajputomsingh/relay-node
@@ -264,7 +252,7 @@ await relay.sendEvent(
 );
 ```
 
-**Python**
+### Python
 
 ```bash
 pip install relay-python-sdk
@@ -310,7 +298,17 @@ The API specification is maintained in the repository.
 
 ## Security
 
-Relay supports HMAC-SHA256 signatures for outgoing webhook requests. When an endpoint has a signing secret configured, Relay signs the original request body and includes the signature in the `X-Relay-Signature` header.
+Relay supports HMAC-SHA256 signatures for outgoing webhook requests. When an endpoint has a signing secret configured, Relay signs the original request body and includes the signature in the `X-Relay-Signature` header. The HMAC signature is computed over the timestamp value from `X-Relay-Timestamp` and the original request body.
+
+Receivers should verify requests with the SDK helpers, which check the signature and reject timestamps outside a freshness window:
+
+| SDK                                                           | Helper                         | Freshness window                        |
+| ------------------------------------------------------------- | ------------------------------ | --------------------------------------- |
+| [Go](sdk-go/README.md#webhook-signatures)                     | `relay.VerifyWebhookSignature` | Required argument; pass `5*time.Minute` |
+| [Node.js](sdk-node/README.md#webhook-signatures)              | `verifyWebhookSignature`       | Five minutes by default                 |
+| [Python](sdk-python/README.md#webhook-signature-verification) | `verify_webhook_signature`     | Five minutes by default                 |
+
+To verify requests without an SDK, follow the [webhook signing protocol](docs/webhook-signing.md).
 
 Receiving applications should verify signatures against the raw request body using constant-time comparison. API keys and signing secrets should be kept out of source control, and production deployments should use HTTPS.
 
@@ -345,8 +343,8 @@ Health checks, delivery attempt history, graceful shutdown, and lease recovery a
 | `status`         | `ok`, `degraded`, `down`  | `down` when MongoDB is unreachable, `degraded` when the worker is not `ok`, otherwise `ok`                                                                |
 | `mongo`          | `ok`, `unreachable`       | MongoDB answered a ping within 2 seconds                                                                                                                  |
 | `worker`         | `ok`, `stale`, `disabled` | `stale` when the delivery worker has not polled for more than three poll intervals, `disabled` when it never started; omitted when MongoDB is unreachable |
-| `version`        | string                    | build version, `dev` unless set with `-ldflags "-X main.version=<version>"`                                                                               |
-| `uptime_seconds` | integer                   | seconds since the process started                                                                                                                         |
+| `version`        | string                    | Build version, `dev` unless set with `-ldflags "-X main.version=<version>"`                                                                               |
+| `uptime_seconds` | integer                   | Seconds since the process started                                                                                                                         |
 
 The endpoint returns `200` for `ok` and `degraded`, and `503` for `down`. An idle worker that finds nothing to deliver still reports `ok`, because worker health comes from its last poll rather than its last delivery. For per-destination health, use `GET /v1/endpoints/{id}/health`.
 
@@ -396,9 +394,44 @@ go build ./...
 git diff --check
 ```
 
+## Multi-Tenant Architecture
+
+Relay implements tenant isolation across its API authentication, persistence, and delivery lifecycle.
+
+### Tenant identity and authentication
+
+Tenant identity is resolved from trusted API credentials and propagated through request handling and tenant-scoped data access.
+
+Relay supports two authentication paths:
+
+- **MongoDB-backed API keys** - `MongoResolver` looks up the SHA-256 hash of a presented key in the `api_keys` collection and validates its tenant mapping, expiration, and revocation state.
+- **Legacy API-key compatibility** - `LegacyResolver` continues to support existing installations by mapping `RELAY_API_KEY` to `RELAY_LEGACY_TENANT_ID`.
+
+The application composes these with `ChainResolver`, trying the legacy resolver and then the MongoDB-backed resolver. The operator-only `/metrics` route remains outside tenant middleware and uses `RELAY_METRICS_API_KEY`.
+
+### Tenant-scoped processing
+
+Tenant context is carried through request handling, repository operations, delivery processing, retries, replay, and recovery. Tenant-aware repository queries enforce data isolation at the persistence boundary.
+
+### Legacy data migration
+
+The `relay-admin migrate-tenant` commands support controlled migration of legacy records:
+
+- `plan` - Inspect ownership and identify migration blockers without modifying data.
+- `apply` - Backfill eligible records for an explicitly selected tenant.
+- `verify` - Check tenant ownership across the relevant collections.
+
+See the [tenant migration guide](docs/tenant-migration.md) for preflight requirements, backup and maintenance guidance, migration commands, verification, and recovery considerations.
+
+**Migration safety matters:** the migration is intended for records whose ownership is known. Back up the database, stop all writers, confirm the ownership policy, and verify the result before resuming traffic. The migration tool does not infer tenant ownership.
+
 ## Current Limitations
 
-Relay currently targets single-tenant deployments. Tenant isolation and per-tenant authorization are not implemented. There is no dedicated web dashboard for managing events and endpoints, and metrics collection currently queries MongoDB during Prometheus scrapes. Full network-level end-to-end testing is also an area for further work.
+The multi-tenant implementation is present on `main`, including the live MongoDB-backed authentication chain and legacy migration tooling. However, implementation completion is not the same as release validation.
+
+Relay v1.5.0 is tracking additional production-readiness work, including concurrent tenant-isolation testing, multi-instance delivery coordination, security regression coverage, failure-recovery validation, and reproducible performance benchmarks. See [issue #213](https://github.com/rajputomsingh/Relay/issues/213).
+
+There is currently no dedicated web dashboard for managing events and endpoints. Metrics collection queries MongoDB during Prometheus scrapes, and full network-level end-to-end testing remains an area for further work.
 
 ## Roadmap
 
@@ -416,13 +449,22 @@ Relay currently targets single-tenant deployments. Tenant isolation and per-tena
 - [x] CI/CD pipeline with `golangci-lint`
 - [x] Official Go, Node.js, and Python SDKs
 - [x] `relay-cli` with signed `listen` forwarding (v1.4.0)
+- [x] Timestamped HMAC signing (`X-Relay-Timestamp`) with receiver-side freshness verification
+- [x] Automated SDK release workflows (#179)
+- [x] Multi-tenant schema and tenant ownership foundations
+- [x] Tenant identity resolution and context propagation
+- [x] Tenant-scoped repository isolation
+- [x] Tenant-aware delivery workers, retries, replay, and recovery
+- [x] MongoDB-backed API-key authentication through `ChainResolver`
+- [x] Legacy record migration tooling (`relay-admin migrate-tenant`)
+
+### In Progress
+
+- [ ] v1.5.0 production-readiness validation - concurrent tenant workloads, security regression coverage, multi-instance delivery coordination, failure recovery, and reproducible benchmarks ([#213](https://github.com/rajputomsingh/Relay/issues/213))
 
 ### Planned
 
-- [ ] Tenant isolation and multi-tenant authorization (see [RFC](docs/rfcs/0001-multi-tenant.md))
 - [ ] Web dashboard for event inspection and replay
-- [ ] Replay attack protection with timestamped HMAC
-- [ ] Automated SDK releases
 
 ## Contributing
 
@@ -436,14 +478,10 @@ For substantial changes, please open an issue first so the proposed approach can
 
 Relay is built with contributions from the community.
 
-<!-- contributors:end -->
-
+<!-- contributors:start -->
 <p align="center">
   <a href="https://github.com/rajputomsingh/Relay/graphs/contributors">
-    <img
-      src="https://contrib.rocks/image?repo=rajputomsingh/Relay"
-      alt="Relay contributors"
-    />
+    <img src="https://contrib.rocks/image?repo=rajputomsingh/Relay" alt="Relay contributors" />
   </a>
   <br />
   <sub>
@@ -453,6 +491,7 @@ Relay is built with contributions from the community.
     <a href="CONTRIBUTORS.md">project contributor list</a>.
   </sub>
 </p>
+<!-- contributors:end -->
 
 ## License
 

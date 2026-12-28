@@ -70,7 +70,7 @@ func (f EventFilter) Matches(source, eventType string) bool {
 // Endpoint is a webhook destination.
 type Endpoint struct {
 	ID            bson.ObjectID `bson:"_id,omitempty"             json:"id"`
-	TenantID      string        `bson:"tenant_id,omitempty" json:"-"`
+	TenantID      string        `bson:"tenant_id,omitempty"       json:"-"`
 	Name          string        `bson:"name"                      json:"name"`
 	URL           string        `bson:"url"                       json:"url"`
 	SigningSecret string        `bson:"signing_secret,omitempty"  json:"-"`
@@ -82,6 +82,11 @@ type Endpoint struct {
 	UpdatedAt     time.Time     `bson:"updated_at"                json:"updated_at"`
 	DisabledAt    *time.Time    `bson:"disabled_at,omitempty"     json:"disabled_at,omitempty"`
 }
+
+// ValidationError describes an invalid endpoint field supplied by a caller.
+type ValidationError string
+
+func (e ValidationError) Error() string { return string(e) }
 
 // Validate checks the endpoint's fields before persisting.
 // It does not check uniqueness; that is enforced by the database.
@@ -103,15 +108,15 @@ func (e *Endpoint) ValidateWithOptions(opts ValidationOptions) error {
 
 	switch {
 	case e.Name == "":
-		return errors.New("endpoint name is required")
+		return ValidationError("endpoint name is required")
 	case len(e.Name) > 200:
-		return errors.New("endpoint name must be at most 200 characters")
+		return ValidationError("endpoint name must be at most 200 characters")
 	case e.URL == "":
-		return errors.New("endpoint URL is required")
+		return ValidationError("endpoint URL is required")
 	case e.MaxAttempts < 1 || e.MaxAttempts > 20:
-		return errors.New("max_attempts must be between 1 and 20")
+		return ValidationError("max_attempts must be between 1 and 20")
 	case e.RateLimitRPS < 0 || e.RateLimitRPS > 1000:
-		return errors.New(
+		return ValidationError(
 			"rate_limit_rps must be 0 (unlimited) or between 1 and 1000",
 		)
 	}
@@ -121,7 +126,7 @@ func (e *Endpoint) ValidateWithOptions(opts ValidationOptions) error {
 	}
 
 	if e.SigningSecret != "" && len(e.SigningSecret) < 32 {
-		return errors.New(
+		return ValidationError(
 			"signing secret must contain at least 32 characters",
 		)
 	}

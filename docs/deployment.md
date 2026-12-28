@@ -385,6 +385,15 @@
 
   ## 11. Troubleshooting
 
+  ### Graceful shutdown
+
+  On SIGTERM or SIGINT, Relay cancels the delivery worker and reconciler and drains
+  HTTP requests. HTTP shutdown, waiting for both loops, and MongoDB disconnection
+  share a 15-second deadline. Relay logs a warning if the background loops do not
+  exit in time and proceeds with disconnection. Any delivery left in processing
+  is eligible for recovery after its lease expires (30 seconds from the claim);
+  assume a webhook might be sent again if its delivery result was not recorded.
+
   ### Relay refuses to start
 
   Check that all required environment variables are configured:
