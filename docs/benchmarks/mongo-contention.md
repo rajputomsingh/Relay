@@ -1,14 +1,17 @@
 # MongoDB contention during ingestion and delivery
 
 [Issue #77](https://github.com/rajputomsingh/Relay/issues/77) asks how
-ingestion and delivery interact on one MongoDB client. At 400 offered
-events/s with 1,600 pending rows, mixing the paths reduced delivery from
+ingestion and delivery interact on one MongoDB client. In four-second
+trials at 400 offered events/s with 1,600 pending rows, mixing the paths
+reduced delivery from
 398.50 to 299.00/s. The p95 claim command rose from 7.28 to 24.31 ms.
 Pool checkout p95 was under 1 µs in both cases. Starting mixed with an empty
 queue instead yielded 399.00 deliveries/s. Queue depth materially changed
-the result.
+the result. Over 30 seconds, seeded mixed delivery fell to 134.70/s
+while empty-start delivery held at 399.87/s. See the [longer runs](#thirty-second-mixed-follow-up)
+before using short trials for sizing.
 
-## Measured results
+## Four-second results
 
 Each cell is the median of three trial values, including the individual
 nearest-rank percentiles. The first column applies to **each** active path.
@@ -81,51 +84,137 @@ are totals per trial, including work while handlers settle.
 | 1200 | 1 worker | 20.5 | 12 | 0.63 | 12.95 | 4531303 | 0 | 167 | 203 |
 | 1200 | empty start | 37.7 | 19 | 0.92 | 11.56 | 3743530 | 1991 | 286 | 188 |
 
+## Thirty-second mixed follow-up
+
+[Seven additional runs](../../bench/mongo-contention/long.jsonl) on the
+same machine, image and driver each started a fresh container. We fixed
+the initial pending count to the matching four-second case. Leaving the
+default in place would multiply the starting queue by 7.5. Each condition
+ran **once**, with 32 handler slots, four workers and pool minimum zero.
+These are individual observations, separate from the short-run medians.
+
+| Offered/s | Seed | Max pool | I/s | I p95 / p99 ms | D/s | D p95 / p99 ms | Skipped | Pool % | Checkout p95 / p99 µs |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 80 | 320 | 24 | 80.00 | 8.01 / 9.67 | 80.00 | 12.24 / 14.83 | 0 | 4.5 | 2.46 / 13.25 |
+| 400 | 1600 | 24 | 399.97 | 5.97 / 6.95 | 134.70 | 77.76 / 139.12 | 0 | 21.5 | 0.58 / 1.04 |
+| 400 | 0 | 24 | 399.97 | 3.92 / 4.41 | 399.87 | 2.69 / 3.27 | 0 | 11.8 | 0.58 / 1.38 |
+| 400 | 1600 | 4 | 399.77 | 24.18 / 27.39 | 138.13 | 56.83 / 109.10 | 0 | 98.2 | 2974.42 / 4222.08 |
+| 1200 | 4800 | 24 | 1199.90 | 4.70 / 7.47 | 40.07 | 231.59 / 847.12 | 0 | 32.9 | 0.54 / 1.00 |
+| 1200 | 0 | 24 | 1199.90 | 5.44 / 7.88 | 108.07 | 120.11 / 321.30 | 0 | 33.7 | 0.63 / 1.54 |
+| 1200 | 4800 | 4 | 707.97 | 60.27 / 64.65 | 48.70 | 115.77 / 208.83 | 14730 | 98.2 | 8458.42 / 10522.83 |
+
+The timeline uses existing driver callbacks to avoid load from polling.
+For runs of at least five seconds it records acknowledged fan-out upserts
+and delivered writes in five-second intervals, including a shorter last
+interval if needed. Outstanding equals the seed plus cumulative upserts
+minus delivery acknowledgements. This estimates pending plus processing for
+a 204 sink with no terminal failures. The final queue is reconciled below. Latency
+columns below refer to the claim command alone, grouped by completion time.
+
+| Offered/s | Seed | Max pool | Outstanding at 5, 10, 15, 20, 25, 30 s | Final queue | D/s first → last 5 s | Claim p95 ms first → last 5 s |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 80 | 320 | 24 | 320 → 320 → 320 → 320 → 320 → 320 | 320 | 80.0 → 80.0 | 4.48 → 12.22 |
+| 400 | 1600 | 24 | 2110 → 3222 → 4654 → 6213 → 7862 → 9559 | 9559 | 298.0 → 60.6 | 27.76 → 138.52 |
+| 400 | 0 | 24 | 4 → 4 → 4 → 4 → 4 → 4 | 4 | 399.2 → 400.0 | 0.96 → 1.09 |
+| 400 | 1600 | 4 | 2131 → 3223 → 4610 → 6134 → 7759 → 9453 | 9456 | 293.4 → 61.4 | 13.85 → 102.84 |
+| 1200 | 4800 | 24 | 10355 → 16104 → 21928 → 27796 → 33687 → 39597 | 39598 | 88.8 → 18.0 | 102.35 → 297.11 |
+| 1200 | 0 | 24 | 3982 → 9456 → 15172 → 20986 → 26859 → 32757 | 32758 | 403.2 → 20.4 | 19.03 → 689.14 |
+| 1200 | 4800 | 4 | 8976 → 12658 → 16017 → 19134 → 21975 → 24596 | 24609 | 87.0 → 27.0 | 19.07 → 173.08 |
+
+The seven trials recorded zero handler errors, failed attempts, timeouts,
+worker processing errors and failed checkouts. Of 146,400 scheduled arrivals,
+14,730 were skipped and 46 accepted requests finished after cutoff. Final
+delivered counts matched the in-window acknowledgements in all seven.
+Late upserts can raise the final queue above the last timeline value.
+
+**Count reconciliation.** Final queue in this table uses starting rows +
+accepted requests (including late 202s) − stored delivered rows. Every
+event has one destination and no delivery failed. Two first-pass raw
+pending + processing sums exceed this balance by one (9,560 and 39,599,
+both seeded pool-24 trials). Separate status reads can straddle a claim
+still executing during cancellation. We retained those original JSON
+records. The harness now groups all states in one aggregation and checks
+the row total against seed and accepted requests when ingress has no errors.
+The timing window ends before either counting method runs.
+
+[Two additional 30-second checks](../../bench/mongo-contention/queue-check.jsonl)
+with the new aggregation reconciled exactly. With pool 24 and the original
+seeds, 400/s produced 399.97 ingested and 131.90 delivered per second
+(delivery p95/p99 77.78/139.48 ms, 9,643 left). At 1,200/s the corresponding
+rates were 1,199.83 and 39.37 (233.10/973.57 ms, 39,619 left). Neither run
+skipped arrivals. The large p99 variation at 1,200/s warrants caution.
+
+### Why the longer runs differ
+
+With 400/s and pool 24, the first five seconds reproduced the four-second
+delivery rate closely (298 versus 299/s). By the last five seconds only
+60.6/s completed. Checkout p95 over 30 seconds was 0.58 µs, while the p95
+claim command went from 27.76 to 138.52 ms. Server-wide documents examined
+reached 22,900,184 versus 204,531 at the same rate from empty. At 80/s
+the outstanding count stayed constant but claim p95 still rose. Pending
+depth alone cannot explain every change. Completed rows also accumulate.
+
+The default MongoDB slow log offers a narrower view. In the seeded 400/s
+pool-4 run, all 46 logged slow delivery claims reported an index scan on
+`{ tenant_id: 1, event_id: 1 }` and a sort. In the seeded 1,200/s pool-24
+run, all 257 reported that scan, 255 reported a sort and the median was
+27,871 documents examined per logged claim. At 1,200/s from empty, 144 of
+213 slow claims used the tenant/endpoint/status index and the other 69
+reported due and lease index scans. These records included write conflicts.
+The global claim tests for a valid tenant and does not constrain
+event ID. A growing scan and competing updates are consistent with the
+higher claim latency. These are selected slow operations (at least 100 ms
+here), possibly including interrupted claims. They cannot establish the
+plan for all claims or attribute the slowdown to a single cause.
+
+To inspect this subset, run the following in another terminal while the
+trial is running. Use the exact container name printed to stderr for that
+trial. This optional check uses jq and reads the existing logs.
+
+```sh
+name='relay-contention-REPLACE_WITH_PRINTED_SUFFIX'
+docker logs -f "$name" | jq -c 'select(.msg == "Slow query" and
+  .attr.command.findAndModify == "deliveries") |
+  .attr | {planSummary, hasSortStage, docsExamined, writeConflicts, durationMillis}'
+```
+
 ## What to try by offered rate
 
-These are comparisons of the tested points, with one endpoint per event.
-The rate bands do not locate capacity boundaries.
+These comparisons assume one endpoint per event. The tested points do
+not establish capacity boundaries.
 
-- **Below 100 events/s (80 tested).** One worker held 80 deliveries/s and
-  reduced delivery p95 from 6.75 to 3.95 ms compared with four. Start with
-  one worker for this fast endpoint and monitor backlog. Pool 4 also held
-  80/s with four workers, though checkout p95 rose from 2.54 to 463 µs.
-  There is no throughput evidence here for increasing the pool above four.
-  These two changes were tested separately. The existing single-event
-  queries and indexes kept pace. No batching or index change is justified
-  at this point.
-- **100–1,000 events/s (400 tested).** With 1,600 pending rows, four workers
-  delivered 299/s versus 180.5/s with one. Pool 4 was 98% occupied and
-  ingress p95 reached 10.65 ms versus 6.35 ms with pool 24. Prefer the
-  larger tested pool for ingress latency under this load. Delivery still
-  fell behind with either pool. At the same rate with an empty start,
-  four workers and pool 24 delivered 399/s. Check backlog before tuning
-  pool size. The seeded mixed run examined 2.82 million documents versus
-  27 thousand from empty. Compare claim plans at both queue sizes before
-  testing an index change. The per-event path kept up from empty, and
-  these runs give no estimate of a batching benefit.
-- **Above 1,000 events/s (1,200 tested).** Max pool 4 reached 97.3%
-  occupancy. With all handler slots busy the generator skipped a median
-  1,029 of 4,800 arrivals. Pool 24 admitted the full load and lifted
-  successful ingress from 935 to 1,199/s. Use the larger tested pool when
-  protecting ingress, while tracking queue growth. It still delivered only
-  93.5/s with 4,800 initial rows. The narrower pool's lower delivery p95
-  came with reduced admitted ingress, so the delivered latencies do not
-  represent equal work.
-  Four workers raised delivery from 80.75 to 93.50/s compared
-  with one but also raised claim p95 from 12.95 to 79.81 ms. Even from
-  empty, delivery reached only 446.75/s and left 3,013 rows. Treat this as
-  overload. Investigate sorted claim cost and concurrent writes before
-  adding workers. A larger pool alone has no demonstrated path to 1,200
-  deliveries/s. Batching gains and alternative indexes remain unmeasured.
+- **Below 100 events/s (80 tested).** With four workers and pool 24, the
+  queue stayed at 320 for 30 seconds, with no spare polling capacity to
+  drain it. Delivery p95 rose from 6.75 ms in the short trials to 12.24 ms.
+  In the short tests one worker held 80/s with a 3.95 ms p95, and pool 4
+  separately held 80/s with four workers. Evaluate those settings separately
+  over a longer window before reducing either. Monitor claim time as
+  history grows. The current per-event path kept pace.
+- **100–1,000 events/s (400 tested).** Pool 24 with four workers kept up
+  from empty (399.87/s), but delivered only 134.70/s with 1,600 initial
+  rows versus 299/s in four seconds. Monitor the rate of queue growth and
+  test recovery from a burst. Pool 4 reached 98.2% utilization and
+  ingress p95 rose to 24.18 ms versus 5.97 ms with pool 24. Prefer the
+  larger tested pool for ingress latency in this scenario. Neither cleared
+  the backlog. Four workers outperformed one in seeded short runs (299
+  versus 180.50/s). Long single-worker performance remains unmeasured.
+- **Above 1,000 events/s (1,200 tested).** Pool 24 admitted every request
+  while pool 4 skipped 40.9% of scheduled arrivals. The lower delivery
+  latency with pool 4 came with less admitted work. Pool 24 protected
+  ingress but delivered only 40.07/s over 30 seconds with 4,800 initial
+  rows, down from 93.50/s in four seconds. Even from empty, delivery fell
+  from 403.2/s to 20.4/s within the run. Treat this as overload. Short runs
+  with four workers beat one by 12.75 deliveries/s but increased claim p95
+  from 12.95 to 79.81 ms. Investigate sorted scans and concurrent writes
+  before increasing worker count or pool limits further.
 
 ### Limits
 
 The worker checks expired leases before claiming. Its claim matches pending
 and expired processing rows, then sorts by `next_attempt_at` and `created_at`.
 The existing `idx_delivery_due` and `idx_delivery_lease` start with status and
-include a time field. The measurements do not reveal the winning plan or
-prove that a missing sort key caused the slowdown. Compare execution stats
+include a time field. Slow log samples cannot establish whether a missing
+sort key caused the slowdown. Compare execution stats
 for the equivalent filter and sort on an isolated copy before proposing
 a new index. No alternative indexes, query shapes or timed batches were
 tested.
@@ -152,12 +241,20 @@ go run ./bench/mongo-contention -h
 go run ./bench/mongo-contention -mode mixed -rate 400 -seconds 4 \
   -ingesters 32 -workers 4 -min-pool 0 -max-pool 24 -repeat 3
 sh bench/mongo-contention/matrix.sh > /tmp/relay-contention.jsonl
+sh bench/mongo-contention/long.sh > /tmp/relay-contention-long.jsonl
+
+# Reproduce the two count checks
+for rate in 400 1200; do
+  go run ./bench/mongo-contention -mode mixed -seconds 30 -workers 4 \
+    -ingesters 32 -rate "$rate" -backlog "$((4 * rate))" -max-pool 24
+done > /tmp/relay-queue-check.jsonl
 ```
 
-[Full measured output](../../bench/mongo-contention/results.jsonl) contains
+[Four-second output](../../bench/mongo-contention/results.jsonl) contains
 one JSON object per trial. The [matrix](../../bench/mongo-contention/matrix.sh)
 runs the three modes in order, then three mixed variants, for each rate.
-Allow about five minutes. To test an empty queue set `-backlog 0`. To isolate
+Allow about five minutes for that matrix and four more for the
+[30-second script](../../bench/mongo-contention/long.sh). To test an empty queue set `-backlog 0`. To isolate
 rate from starting queue size use the same explicit `-backlog` for all rates.
 A delivery-only run needs pending rows to do useful work.
 
@@ -176,7 +273,8 @@ container with `docker rm -fv <name>`.
 - Apple M3 Max, 48 GiB RAM, macOS 26.6.2. Docker Engine 29.9.3,
   10 virtual CPUs and 23.4 GiB VM memory. MongoDB 7.0.48, image
   `mongo@sha256:9896df581dfd0718b7abe112f4c37598d0986c54060e4ec1384997e6503c8c71`.
-- Four seconds per trial, three repetitions, 32 concurrent handler slots,
+- Four seconds per trial with three repetitions in the original matrix,
+  30 seconds once per condition in the follow-up. 32 concurrent handler slots,
   four worker goroutines, shared pool min 0 / max 24 unless indicated.
   Index creation and seeding run before the clock. No separate warm-up.
   Repeats share the running server within each invocation, so cache and

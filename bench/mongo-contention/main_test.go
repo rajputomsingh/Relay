@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/tenant"
@@ -132,5 +133,59 @@ func TestIngest(t *testing.T) {
 	past := ingest(t.Context(), h, c, now.Add(-time.Second), now)
 	if past.Skipped != 10 || past.Started != 0 || past.LatencyMS != nil {
 		t.Fatalf("%+v", past)
+	}
+}
+
+func TestTimeline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var m monitor
+		start := time.Now()
+		m.begin(start, start.Add(7*time.Second))
+		cb := m.commands()
+		id := bson.NewObjectID()
+		update := func(req int64, reply bson.M) {
+			cb.Succeeded(t.Context(), &event.CommandSucceededEvent{
+				CommandFinishedEvent: event.CommandFinishedEvent{CommandName: "update", RequestID: req},
+				Reply:                raw(t, reply),
+			})
+		}
+		upsert := bson.M{"n": 1, "upserted": bson.A{bson.M{"_id": id}}}
+		update(1, upsert)
+		update(2, bson.M{"n": 1}) // an ordinary parent update
+		time.Sleep(5 * time.Second)
+		cb.Succeeded(t.Context(), &event.CommandSucceededEvent{
+			CommandFinishedEvent: event.CommandFinishedEvent{CommandName: "findAndModify", Duration: time.Millisecond},
+			Reply:                raw(t, bson.M{"value": bson.M{"_id": id, "created_at": start}}),
+		})
+		cb.Started(t.Context(), &event.CommandStartedEvent{CommandName: "update", RequestID: 3,
+			Command: raw(t, bson.M{"updates": bson.A{bson.M{"q": bson.M{"_id": id}, "u": bson.M{"$set": bson.M{"status": "delivered"}}}}})})
+		update(3, bson.M{"n": 1})
+		time.Sleep(2 * time.Second)
+		update(4, upsert) // exactly at cutoff
+		r := report{Config: config{Mode: "mixed", Seconds: 7, Backlog: 10, MaxPool: 4}}
+		m.summarize(&r)
+		if len(r.Timeline) != 2 {
+			t.Fatal(r.Timeline)
+		}
+		first, last := r.Timeline[0], r.Timeline[1]
+		if first.EndSecond != 5 || first.Enqueued != 1 || first.Outstanding != 11 || first.ClaimMS != nil ||
+			last.EndSecond != 7 || last.Enqueued != 0 || last.Delivered != 1 || last.Outstanding != 10 || last.ClaimMS == nil || last.ClaimMS.P95 != 1 {
+			t.Fatalf("unexpected intervals: %+v", r.Timeline)
+		}
+	})
+}
+
+func TestCheckTotal(t *testing.T) {
+	r := report{Config: config{Backlog: 2}, Ingest: &metrics{Success: 3, Late: 1, Skipped: 4}, Queue: map[string]int64{"pending": 2, "processing": 1, "delivered": 3}}
+	if err := checkTotal(&r); err != nil {
+		t.Fatal(err)
+	}
+	r.Queue["processing"]++
+	if checkTotal(&r) == nil {
+		t.Fatal("double-counted work passed validation")
+	}
+	r.Ingest.Errors = 1
+	if err := checkTotal(&r); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -153,6 +153,7 @@ type report struct {
 	Queue               map[string]int64
 	Resources           *resources
 	Server              *counters
+	Timeline            []interval `json:",omitempty"`
 }
 
 func trial(ctx context.Context, uri, id string, c config) (report, error) {

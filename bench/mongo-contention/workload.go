@@ -102,16 +102,59 @@ func measure(ctx context.Context, db *mongo.Database, id string, m *monitor, r *
 		}
 	}
 	m.summarize(r)
-	r.Queue = make(map[string]int64)
-	for _, s := range []string{"pending", "processing", "failed", "delivered"} {
-		n, err := rows.CountDocuments(ctx, bson.M{"status": s})
-		if err != nil {
-			return err
-		}
-		r.Queue[s] = n
+	// A canceled claim may still move a row from pending to processing
+	// on the server. Four separate counts can count that row twice.
+	var err error
+	r.Queue, err = queueCounts(ctx, rows)
+	if err != nil {
+		return err
+	}
+	if err := checkTotal(r); err != nil {
+		return err
 	}
 	if r.Delivery != nil && r.Queue["delivered"] < int64(r.Delivery.Success) {
 		return fmt.Errorf("observed more delivery acknowledgements than stored deliveries")
+	}
+	return nil
+}
+
+func queueCounts(ctx context.Context, rows *mongo.Collection) (map[string]int64, error) {
+	cur, err := rows.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.M{"_id": "$status", "count": bson.M{"$sum": 1}}}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var groups []struct {
+		Status string `bson:"_id"`
+		Count  int64  `bson:"count"`
+	}
+	if err := cur.All(ctx, &groups); err != nil {
+		return nil, err
+	}
+	counts := map[string]int64{"pending": 0, "processing": 0, "failed": 0, "delivered": 0}
+	for _, g := range groups {
+		counts[g.Status] = g.Count
+	}
+	return counts, nil
+}
+
+// Each accepted event in this workload fans out to exactly one endpoint.
+// Failed requests may have partially persisted, so no equality is implied.
+func checkTotal(r *report) error {
+	want := int64(r.Config.Backlog)
+	if r.Ingest != nil {
+		if r.Ingest.Errors != 0 {
+			return nil
+		}
+		want += int64(r.Ingest.Success + r.Ingest.Late)
+	}
+	var total int64
+	for _, n := range r.Queue {
+		total += n
+	}
+	if total != want {
+		return fmt.Errorf("delivery count %d, expected %d from seed and accepted requests", total, want)
 	}
 	return nil
 }

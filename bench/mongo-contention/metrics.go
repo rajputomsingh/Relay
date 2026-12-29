@@ -50,6 +50,17 @@ type poolStats struct {
 
 type claim struct{ start, created time.Time }
 
+// Reconstruct outstanding work from write acknowledgements. No sampling
+// query competes for the pool. Only fan-out upserts rows in this workload.
+const bin = 5 * time.Second
+
+type interval struct {
+	EndSecond                        int
+	Enqueued, Delivered, Outstanding int
+	ClaimMS                          *percentiles
+	claims                           []time.Duration
+}
+
 type monitor struct {
 	mu                               sync.Mutex
 	start, end, last                 time.Time
@@ -60,6 +71,7 @@ type monitor struct {
 	delivery                         metrics
 	byID                             map[bson.ObjectID]claim
 	writes                           map[int64]claim
+	timeline                         []interval
 }
 
 func (m *monitor) begin(start, end time.Time) {
@@ -68,6 +80,12 @@ func (m *monitor) begin(start, end time.Time) {
 	m.start, m.last, m.end = start, start, end
 	m.byID = make(map[bson.ObjectID]claim)
 	m.writes = make(map[int64]claim)
+	if span := end.Sub(start); span >= bin {
+		m.timeline = make([]interval, (span+bin-1)/bin)
+		for i := range m.timeline {
+			m.timeline[i].EndSecond = int(min(span, bin*time.Duration(i+1)) / time.Second)
+		}
+	}
 }
 
 func (m *monitor) integrate(now time.Time) {
@@ -152,14 +170,21 @@ func (m *monitor) succeeded(_ context.Context, e *event.CommandSucceededEvent) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.end.IsZero() {
+	if m.end.IsZero() || now.Before(m.start) {
 		return
+	}
+	var bucket *interval
+	if now.Before(m.end) && len(m.timeline) > 0 {
+		bucket = &m.timeline[now.Sub(m.start)/bin]
 	}
 	if e.CommandName == "findAndModify" {
 		if !now.Before(m.end) {
 			return
 		}
 		m.claims = append(m.claims, e.Duration)
+		if bucket != nil {
+			bucket.claims = append(bucket.claims, e.Duration)
+		}
 		id, ok := e.Reply.Lookup("value", "_id").ObjectIDOK()
 		if !ok {
 			m.delivery.EmptyClaims++
@@ -168,6 +193,9 @@ func (m *monitor) succeeded(_ context.Context, e *event.CommandSucceededEvent) {
 		created, _ := e.Reply.Lookup("value", "created_at").TimeOK()
 		m.byID[id] = claim{now.Add(-e.Duration), created}
 		return
+	}
+	if bucket != nil && e.Reply.Lookup("upserted", "0", "_id").Type != 0 {
+		bucket.Enqueued++
 	}
 	c, ok := m.writes[e.RequestID]
 	delete(m.writes, e.RequestID)
@@ -180,6 +208,9 @@ func (m *monitor) succeeded(_ context.Context, e *event.CommandSucceededEvent) {
 		return
 	}
 	m.delivery.Success++
+	if bucket != nil {
+		bucket.Delivered++
+	}
 	m.service = append(m.service, now.Sub(c.start))
 	m.queue = append(m.queue, now.Sub(c.created))
 }
@@ -192,6 +223,15 @@ func (m *monitor) summarize(r *report) {
 	m.pool.Checkouts = len(m.checkout)
 	m.pool.CheckoutMS = quantiles(m.checkout)
 	r.Pool = m.pool
+	outstanding := r.Config.Backlog
+	for i := range m.timeline {
+		b := &m.timeline[i]
+		outstanding += b.Enqueued - b.Delivered
+		b.Outstanding = outstanding
+		b.ClaimMS = quantiles(b.claims)
+		b.claims = nil
+	}
+	r.Timeline = m.timeline
 	if r.Config.Mode != "ingestion-only" {
 		m.delivery.Target = r.Config.Rate * r.Config.Seconds
 		m.delivery.ClaimCommandMS = quantiles(m.claims)
