@@ -1,0 +1,199 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rajputomsingh/relay/internal/database"
+	"github.com/rajputomsingh/relay/internal/delivery"
+	"github.com/rajputomsingh/relay/internal/endpoints"
+	"github.com/rajputomsingh/relay/internal/handlers"
+	"github.com/rajputomsingh/relay/internal/lifecycle"
+	"github.com/rajputomsingh/relay/internal/tenant"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+)
+
+const tid = "relay-benchmark"
+
+func seed(ctx context.Context, db *mongo.Database, url string, count int) error {
+	if err := database.EnsureMultiEndpointIndexes(ctx, db); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	ep := endpoints.Endpoint{ID: bson.NewObjectID(), Name: "sink", TenantID: tid, URL: url, Enabled: true, MaxAttempts: 8, CreatedAt: now, UpdatedAt: now}
+	if _, err := db.Collection("endpoints").InsertOne(ctx, ep); err != nil {
+		return err
+	}
+	for offset := 0; offset < count; offset += 500 {
+		var events, rows []any
+		for i := offset; i < min(offset+500, count); i++ {
+			id := bson.NewObjectID()
+			events = append(events, bson.M{"_id": id, "tenant_id": tid, "idempotency_key": "seed-" + strconv.Itoa(i),
+				"source": "bench", "event_type": "bench.delivery", "data": bson.M{"n": i}, "received_at": now,
+				"status": "accepted", "delivery_status": "pending", "delivery_attempts": 0, "fanout_status": "completed", "fanout_expected_count": 1, "fanout_completed_at": now})
+			rows = append(rows, delivery.Delivery{ID: bson.NewObjectID(), EventID: id, EndpointID: ep.ID, TenantID: tid,
+				Status: delivery.StatusPending, MaxAttempts: ep.MaxAttempts, CreatedAt: now, UpdatedAt: now})
+		}
+		if _, err := db.Collection("events").InsertMany(ctx, events); err != nil {
+			return err
+		}
+		if _, err := db.Collection("deliveries").InsertMany(ctx, rows); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func measure(ctx context.Context, db *mongo.Database, id string, m *monitor, r *report) error {
+	c := r.Config
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	defer sink.Close()
+	if err := seed(ctx, db, sink.URL, c.Backlog); err != nil {
+		return err
+	}
+	events, eps, rows := db.Collection("events"), db.Collection("endpoints"), db.Collection("deliveries")
+	attempts := db.Collection("delivery_attempts")
+	agg := lifecycle.NewAggregator(events, rows)
+	logger := slog.New(slog.DiscardHandler)
+	mux := http.NewServeMux()
+	fanout := delivery.NewFanout(events, eps, rows, agg, logger)
+	handlers.NewEventsHandler(events, rows, fanout, agg).Register(mux)
+	worker := delivery.NewWorker(events, eps, rows, attempts, agg, delivery.Config{
+		Concurrency: c.Workers, PollInterval: time.Second * time.Duration(c.Workers) / time.Duration(c.Rate),
+		RequestTimeout: 10 * time.Second, LeaseDuration: 30 * time.Second, AllowPrivateWebhookURLs: true, Logger: logger,
+	})
+	before := sample(id)
+	initial := snapshot(ctx, db)
+	start := time.Now()
+	end := start.Add(time.Duration(c.Seconds) * time.Second)
+	r.Start = start.UTC()
+	m.begin(start, end)
+	var wg sync.WaitGroup
+	workerCtx, cancel := context.WithCancel(ctx)
+	if c.Mode != "ingestion-only" {
+		wg.Go(func() { worker.Run(workerCtx) })
+	}
+	if c.Mode != "delivery-only" {
+		wg.Go(func() { r.Ingest = ingest(ctx, mux, c, start, end) })
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Until(end)):
+	}
+	cancel()
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.Server = delta(initial, snapshot(ctx, db))
+	r.Resources = usageDelta(before, sample(id))
+	if c.Mode != "ingestion-only" {
+		m.delivery.WorkerErrors = int(worker.ProcessingErrorsTotal())
+		if err := attemptErrors(ctx, attempts, &m.delivery); err != nil {
+			return err
+		}
+	}
+	m.summarize(r)
+	r.Queue = make(map[string]int64)
+	for _, s := range []string{"pending", "processing", "failed", "delivered"} {
+		n, err := rows.CountDocuments(ctx, bson.M{"status": s})
+		if err != nil {
+			return err
+		}
+		r.Queue[s] = n
+	}
+	if r.Delivery != nil && r.Queue["delivered"] < int64(r.Delivery.Success) {
+		return fmt.Errorf("observed more delivery acknowledgements than stored deliveries")
+	}
+	return nil
+}
+
+// A worker canceled at the measurement boundary can leave a lease or record
+// an interrupted attempt. Do not label shutdown cancellations as timeouts.
+func attemptErrors(ctx context.Context, col *mongo.Collection, d *metrics) error {
+	cur, err := col.Find(ctx, bson.M{"outcome": bson.M{"$ne": "delivered"}})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cur.Close(ctx) }()
+	for cur.Next(ctx) {
+		var a delivery.Attempt
+		if err := cur.Decode(&a); err != nil {
+			return err
+		}
+		if strings.Contains(a.Error, "context canceled") {
+			d.ShutdownAttempts++
+			continue
+		}
+		d.Errors++
+		if strings.Contains(a.Error, "timeout") || strings.Contains(a.Error, "deadline exceeded") {
+			d.Timeouts++
+		}
+	}
+	return cur.Err()
+}
+
+// Absolute deadlines keep overload visible. A full handler pool drops that
+// arrival instead of slowing the producer and hiding the offered load.
+func ingest(ctx context.Context, h http.Handler, c config, start, end time.Time) *metrics {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var times []time.Duration
+	s := &metrics{Target: c.Rate * c.Seconds}
+	slots := make(chan struct{}, c.Ingesters)
+	ctx = tenant.WithTenant(ctx, tid)
+	for i := 0; i < s.Target; i++ {
+		due := start.Add(time.Second * time.Duration(i) / time.Duration(c.Rate))
+		if wait := time.Until(due); wait > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(wait):
+			}
+		}
+		if ctx.Err() != nil || !time.Now().Before(end) {
+			break
+		}
+		select {
+		case slots <- struct{}{}:
+			wg.Go(func() {
+				defer func() { <-slots }()
+				body := fmt.Sprintf(`{"source":"bench","event_type":"bench.delivery","data":{"n":%d}}`, i)
+				reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/v1/events", strings.NewReader(body))
+				req.Header.Set("Idempotency-Key", "live-"+strconv.Itoa(i))
+				w := httptest.NewRecorder()
+				begin := time.Now()
+				h.ServeHTTP(w, req)
+				done := time.Now()
+				mu.Lock()
+				defer mu.Unlock()
+				s.Started++
+				if w.Code != http.StatusAccepted {
+					s.Errors++
+					if reqCtx.Err() == context.DeadlineExceeded {
+						s.Timeouts++
+					}
+				} else if !done.Before(end) {
+					s.Late++
+				} else {
+					s.Success++
+					times = append(times, done.Sub(begin))
+				}
+			})
+		default:
+		}
+	}
+	wg.Wait()
+	s.Skipped = s.Target - s.Started
+	s.finish(c.Seconds, times)
+	return s
+}
