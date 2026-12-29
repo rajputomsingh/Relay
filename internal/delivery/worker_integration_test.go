@@ -819,11 +819,22 @@ func TestWorkerIntegrationCancellationPreservesRecoverableDelivery(t *testing.T)
 	if state.Status == StatusDelivered {
 		t.Fatal("delivery marked delivered despite no acknowledgement")
 	}
-	if state.Status != StatusProcessing {
-		t.Fatalf("status = %q; want processing until lease recovery", state.Status)
+
+	// The interrupted attempt's failure must be recorded despite the
+	// cancelled worker context (issue #239), so the delivery returns to
+	// pending for the next claim instead of being stuck in processing
+	// until the lease expires.
+	if state.Status != StatusPending {
+		t.Fatalf("status = %q; want pending after cancelled attempt", state.Status)
 	}
-	if state.LeaseUntil == nil {
-		t.Fatal("expected the interrupted delivery to retain its lease")
+	if state.Attempts != 1 {
+		t.Fatalf("attempts = %d; want 1 after cancelled attempt", state.Attempts)
+	}
+	if state.LeaseUntil != nil {
+		t.Fatalf("expected the lease to be released on cancellation; got %v", state.LeaseUntil)
+	}
+	if state.NextAttemptAt == nil {
+		t.Fatal("expected a retry to be scheduled after the cancelled attempt")
 	}
 }
 

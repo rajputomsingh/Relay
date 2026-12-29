@@ -793,8 +793,17 @@ func (w *Worker) recordFailure(ctx context.Context, delivery Delivery, message s
 		set["next_attempt_at"] = now.Add(delay)
 	}
 
+	// The delivery state update must succeed even when the worker context
+	// has been cancelled (SIGTERM, crash-drain). Without this, an
+	// interrupted attempt leaves attempts == 0 and the next child
+	// re-derives AttemptNumber == 1, producing duplicate attempt numbers.
+	// The attempt-history write in processOne already uses a detached
+	// context; this matches it, with the same 5s bound.
+	writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
 	result, err := w.deliveries.UpdateOne(
-		ctx,
+		writeCtx,
 		bson.M{"_id": delivery.ID, "tenant_id": delivery.TenantID, "status": StatusProcessing, "lease_token": delivery.LeaseToken},
 		bson.M{"$set": set, "$unset": unset},
 	)
