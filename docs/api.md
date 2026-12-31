@@ -17,7 +17,7 @@ Relay does not use numeric or symbolic error codes. A failed request is identifi
 
 ### Authentication
 
-Every `/v1/*` route and `/metrics` requires `Authorization: Bearer <RELAY_API_KEY>`. `/healthz`, `/readyz`, `/v1/health` and `/swagger/` do not check the key.
+Every `/v1/*` route and `/metrics` requires `Authorization: Bearer <RELAY_API_KEY>`. `/healthz`, `/readyz`, `/v1/health`, `/swagger/` and the `/dashboard` HTML page do not check the key. The dashboard's API requests still require authentication.
 
 ## Error index
 

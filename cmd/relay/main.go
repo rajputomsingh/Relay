@@ -350,6 +350,7 @@ func newHTTPHandler(
 
 	rootMux := http.NewServeMux()
 
+	rootMux.HandleFunc("GET /dashboard", serveDashboard)
 	rootMux.Handle("/metrics", operatorAuth(metricsHandler))
 	rootMux.Handle("/", tenantAuth(tenantHandler))
 
