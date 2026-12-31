@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relay · Endpoint health</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: #192b36; background: #f3f6f8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    header { background: #142c39; color: #fff; padding: 18px max(24px, calc((100vw - 1200px) / 2)); }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.2rem; }
+    .mark { width: 28px; height: 28px; border: 2px solid #80d8d1; border-radius: 7px; display: grid; place-items: center; }
+    main { max-width: 1248px; margin: auto; padding: 36px 24px 64px; }
+    h1 { font-size: 2rem; letter-spacing: -.035em; margin: 0 0 6px; }
+    p { margin: 0; line-height: 1.5; }
+    .muted { color: #475e6b; }
+    .connection { margin: 24px 0 32px; background: white; border: 1px solid #c9d5db; border-radius: 10px; padding: 18px; }
+    label { display: block; font-weight: 650; margin-bottom: 7px; }
+    .controls { display: flex; gap: 10px; max-width: 570px; }
+    input, button { font: inherit; border-radius: 6px; min-height: 42px; }
+    input { min-width: 0; flex: 1; border: 1px solid #8499a5; padding: 8px 12px; color: inherit; background: #fff; }
+    button { border: 1px solid #17665f; background: #17665f; color: white; font-weight: 650; padding: 8px 18px; cursor: pointer; }
+    button:hover { background: #104e49; }
+    :focus-visible { outline: 3px solid #147baf; outline-offset: 3px; }
+    .hint { margin-top: 8px; font-size: .875rem; }
+    .section-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+    h2 { margin: 0; font-size: 1.35rem; letter-spacing: -.02em; }
+    .refresh { font-size: .875rem; color: #475e6b; }
+    .table-wrap { overflow-x: auto; border: 1px solid #c9d5db; border-radius: 10px; background: white; }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9rem; }
+    th { background: #e8eef1; color: #344c59; font-size: .8rem; font-weight: 650; white-space: nowrap; }
+    th, td { padding: 13px 14px; vertical-align: top; }
+    tbody tr + tr { border-top: 1px solid #d9e2e6; }
+    .endpoint-name { font-weight: 650; overflow-wrap: anywhere; }
+    .endpoint-url { color: #475e6b; font-size: .8rem; margin-top: 3px; overflow-wrap: anywhere; }
+    .numeric { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .status { display: inline-block; border-radius: 20px; padding: 3px 10px; font-size: .8rem; font-weight: 650; white-space: nowrap; background: #e5eaed; color: #354b57; }
+    .healthy { background: #d9f1e4; color: #165236; }
+    .degraded { background: #fff0cd; color: #724700; }
+    .failing, .error { background: #fce5e2; color: #84261e; }
+    .notice { padding: 12px 14px; border-radius: 7px; margin: 12px 0; overflow-wrap: anywhere; }
+    .empty { padding: 24px 16px; color: #475e6b; }
+    [hidden] { display: none !important; }
+    @media (max-width: 600px) {
+      main { padding: 24px 14px 40px; }
+      header { padding: 14px; }
+      .connection { padding: 14px; }
+      .controls { flex-wrap: wrap; }
+      input { flex-basis: 100%; }
+      button { width: 100%; }
+      .table-wrap { overflow: hidden; }
+      table, tbody { display: block; }
+      thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 12px 8px; }
+      td { display: block; padding: 5px 6px; overflow-wrap: anywhere; }
+      td:first-child, td:nth-child(2), td[colspan] { grid-column: 1 / -1; }
+      td[data-label]::before { content: attr(data-label); display: block; color: #475e6b; font-size: .75rem; font-weight: 600; margin-bottom: 2px; }
+      .numeric { white-space: normal; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="mark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#80d8d1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h5l3-7 4 14 3-7h5"/></svg></span>Relay</div>
+  </header>
+  <main>
+    <h1>Endpoint health</h1>
+    <p class="muted">Monitor webhook delivery results over the past hour.</p>
+    <section class="connection" aria-label="API connection">
+      <form id="connect-form">
+        <label for="api-key">Relay API key</label>
+        <div class="controls">
+          <input id="api-key" type="password" autocomplete="off" spellcheck="false" required placeholder="Enter API key">
+          <button type="submit">Connect</button>
+        </div>
+        <p class="hint muted" id="storage-note">The key is saved in this browser’s local storage.</p>
+      </form>
+    </section>
+    <section aria-labelledby="endpoints-title">
+      <div class="section-head">
+        <h2 id="endpoints-title">Endpoints</h2>
+        <p class="refresh" id="refresh-state" role="status">Waiting for connection</p>
+      </div>
+      <div id="notice" class="notice error" role="alert" hidden></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Endpoint</th><th scope="col">Status</th><th scope="col">Success rate</th><th scope="col">Attempts</th><th scope="col">Consecutive failures</th><th scope="col">Last success</th><th scope="col">Last failure</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <p id="empty" class="empty">Connect with a Relay API key to view endpoints.</p>
+      </div>
+    </section>
+  </main>
+  <script>
+    const keyInput = document.getElementById('api-key');
+    const rows = document.getElementById('rows');
+    const empty = document.getElementById('empty');
+    const notice = document.getElementById('notice');
+    const refreshState = document.getElementById('refresh-state');
+    const storageKey = 'relay.dashboard.apiKey';
+    let key = '';
+    let active = null;
+    let generation = 0;
+
+    try { key = localStorage.getItem(storageKey) || ''; }
+    catch (_) { document.getElementById('storage-note').textContent = 'Browser storage is unavailable. The key will be used for this session.'; }
+    keyInput.value = key;
+
+    function statusFor(endpoint, health) {
+      if (!endpoint.enabled) return ['Disabled', ''];
+      if (health.consecutive_failures > 0) return ['Failing', 'failing'];
+      if (!health.attempts_1h) return ['No activity', ''];
+      if (health.failures_1h > 0) return ['Degraded', 'degraded'];
+      return ['Healthy', 'healthy'];
+    }
+    function timestamp(value) {
+      if (!value) return '—';
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
+    }
+    function cell(row, value, className) {
+      const td = row.insertCell();
+      const labels = ['', '', 'Success rate', 'Attempts', 'Consecutive failures', 'Last success', 'Last failure'];
+      if (labels[td.cellIndex]) td.dataset.label = labels[td.cellIndex];
+      td.textContent = value;
+      if (className) td.className = className;
+      return td;
+    }
+    function renderEndpoint(endpoint, result) {
+      const row = document.createElement('tr');
+      const identity = cell(row, '');
+      const name = document.createElement('div');
+      name.className = 'endpoint-name';
+      name.textContent = endpoint.name || endpoint.id;
+      const url = document.createElement('div');
+      url.className = 'endpoint-url';
+      url.textContent = endpoint.url;
+      identity.append(name, url);
+      if (result.error) {
+        cell(row, 'Unavailable', 'status failing');
+        const error = cell(row, result.error, 'notice error');
+        delete error.dataset.label;
+        error.colSpan = 5;
+        return row;
+      }
+      const health = result.health;
+      const [label, style] = statusFor(endpoint, health);
+      const badge = document.createElement('span');
+      badge.className = 'status ' + style;
+      badge.textContent = label;
+      cell(row, '').append(badge);
+      cell(row, health.attempts_1h ? health.success_rate_1h.toFixed(1) + '%' : '—', 'numeric');
+      cell(row, health.attempts_1h, 'numeric');
+      cell(row, health.consecutive_failures, 'numeric');
+      cell(row, timestamp(health.last_success_at), 'numeric');
+      cell(row, timestamp(health.last_failure_at), 'numeric');
+      return row;
+    }
+    async function request(path, signal) {
+      const response = await fetch(path, { headers: { Authorization: 'Bearer ' + key }, signal, cache: 'no-store' });
+      if (response.status === 401 || response.status === 403) throw new Error('Authorization failed. Check your Relay API key.');
+      if (!response.ok) throw new Error('Relay returned HTTP ' + response.status + '.');
+      return response.json();
+    }
+    function errorText(error) {
+      return error instanceof TypeError ? 'Network request failed. Check the Relay connection.' : error.message || 'Request failed.';
+    }
+    async function refresh() {
+      if (!key || document.hidden || active) return;
+      const controller = new AbortController();
+      active = controller;
+      const current = generation;
+      try {
+        const list = await request('/v1/endpoints', controller.signal);
+        if (!Array.isArray(list.endpoints)) throw new Error('Invalid endpoint list response.');
+        const results = await Promise.all(list.endpoints.map(async endpoint => {
+          try { return { health: await request('/v1/endpoints/' + encodeURIComponent(endpoint.id) + '/health', controller.signal) }; }
+          catch (error) { return { error: errorText(error) }; }
+        }));
+        if (current !== generation || controller.signal.aborted) return;
+        const fragment = document.createDocumentFragment();
+        list.endpoints.forEach((endpoint, index) => fragment.append(renderEndpoint(endpoint, results[index])));
+        rows.replaceChildren(fragment);
+        empty.hidden = list.endpoints.length > 0;
+        empty.textContent = 'No endpoints found for this API key.';
+        notice.hidden = true;
+        refreshState.textContent = 'Updated ' + new Date().toLocaleTimeString() + ' · every 10 seconds';
+      } catch (error) {
+        if (current !== generation || controller.signal.aborted) return;
+        rows.replaceChildren();
+        empty.hidden = true;
+        notice.textContent = errorText(error);
+        notice.hidden = false;
+        refreshState.textContent = 'Refresh failed · retrying every 10 seconds';
+      } finally {
+        if (active === controller) active = null;
+      }
+    }
+    function cancelRefresh() {
+      generation++;
+      if (active) active.abort();
+      active = null;
+    }
+    document.getElementById('connect-form').addEventListener('submit', event => {
+      event.preventDefault();
+      const nextKey = keyInput.value.trim();
+      if (!nextKey) return;
+      cancelRefresh();
+      key = nextKey;
+      try { localStorage.setItem(storageKey, key); }
+      catch (_) { document.getElementById('storage-note').textContent = 'Browser storage is unavailable. The key will be used for this session.'; }
+      rows.replaceChildren();
+      notice.hidden = true;
+      empty.hidden = false;
+      empty.textContent = 'Loading endpoints…';
+      refreshState.textContent = 'Connecting';
+      refresh();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!key) return;
+      if (document.hidden) {
+        cancelRefresh();
+        refreshState.textContent = 'Updates paused while tab is hidden';
+      } else {
+        refresh();
+      }
+    });
+    setInterval(refresh, 10000);
+    if (key) refresh();
+  </script>
+</body>
+</html>

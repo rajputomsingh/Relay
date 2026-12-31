@@ -7,6 +7,17 @@ how to alert on it.
 
 ---
 
+## Endpoint dashboard
+
+Open `/dashboard` on the Relay server and enter a Relay API key to view the
+endpoints and their delivery health. The page refreshes every 10 seconds while
+the tab is visible. The HTML page is public, while endpoint list and health
+requests require the key.
+
+The browser stores the key in local storage for this origin. On a shared device,
+clear the site's storage after use. Authorization and network errors appear on
+the page. An endpoint with no attempts in the last hour has no success rate.
+
 ## Metrics
 
 `GET /metrics` returns Prometheus text format (`text/plain; version=0.0.4`).
