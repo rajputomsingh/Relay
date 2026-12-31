@@ -2,6 +2,8 @@
 
 Reproducible benchmarks for Relay's delivery pipeline. The harness is designed to exercise the real `delivery.Worker` and the production MongoDB schema rather than a separate delivery implementation.
 
+For the full benchmark methodology, including multi-instance and cluster rate-limit comparisons, see [docs/benchmarks.md](../docs/benchmarks.md).
+
 ## Prerequisites
 
 - Go 1.22 or later.

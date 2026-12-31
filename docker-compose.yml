@@ -29,6 +29,7 @@ services:
       - RELAY_METRICS_API_KEY=${RELAY_METRICS_API_KEY:?Set RELAY_METRICS_API_KEY in .env}
       - RELAY_WORKER_POLL_SECONDS=2
       - RELAY_WORKER_CONCURRENCY=4
+      - RELAY_CLUSTER_RATE_LIMIT=${RELAY_CLUSTER_RATE_LIMIT:-false}
     depends_on:
       mongo:
         condition: service_healthy
