@@ -1,304 +1,207 @@
 # Production-Readiness Audit
 
-Status as of commit `<sha>` on `main`.
+Status: v1.5.0 release candidate. Replace this status with the final commit SHA when the document is committed.
 
-This document records the outcome of a systematic review of Relay's
-production-readiness posture. Every claim below is backed by a code
-path, a test, or an explicit "no test exists" marker.
+This document records Relay's production-readiness posture. Claims are tied to implementation paths, tests, or documented limitations.
 
-Legend:
-
-- ✅ Verified by test or explicit code path.
-- ⚠️ Code path exists but lacks a test.
-- ❌ Confirmed gap.
-
----
+Legend: ✅ verified by test or code path; ⚠️ documented limitation; ❌ confirmed gap.
 
 ## Authentication
 
-| Check                                | Status | Evidence                                                                         |
-| ------------------------------------ | ------ | -------------------------------------------------------------------------------- |
-| Write endpoints require Bearer token | ✅     | `internal/handlers/events.go` — `create`, `replay`                               |
-| Read endpoints require Bearer token  | ✅     | `internal/handlers/event_list.go`, `inspection.go`, `metrics.go`, `endpoints.go` |
-| Constant-time key comparison         | ✅     | `subtle.ConstantTimeCompare` in every auth check                                 |
-| Missing key rejected                 | ✅     | `TestEndpointsUnauthorized`                                                      |
-| Wrong key rejected                   | ✅     | `TestEventListRejectsInvalidRequests/incorrect_API_key`                          |
-| Empty configured key rejected        | ✅     | `TestMetricsHandlerRejectsEmptyConfiguredAPIKey`                                 |
-| API key never logged                 | ✅     | Only `error_type` is logged in `cmd/relay/main.go`                               |
-| Health endpoints public              | ✅     | `/healthz` and `/readyz` skip auth by design                                     |
-
----
+| Check                                      | Status | Evidence                                         |
+| ------------------------------------------ | ------ | ------------------------------------------------ |
+| Write endpoints require Bearer token       | ✅     | `internal/handlers/events.go`                    |
+| Read endpoints require Bearer token        | ✅     | Event, inspection, metrics and endpoint handlers |
+| Constant-time key comparison               | ✅     | `subtle.ConstantTimeCompare`                     |
+| Missing, incorrect and empty keys rejected | ✅     | Handler authentication tests                     |
+| API key never logged                       | ✅     | `cmd/relay/main.go` logs generic error types     |
+| Health endpoints public                    | ✅     | `/healthz` and `/readyz` intentionally skip auth |
 
 ## Request Validation
 
-| Check                          | Status | Evidence                                                                                                                         |
-| ------------------------------ | ------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| Body size limit                | ✅     | `http.MaxBytesReader(w, r.Body, maxEventBody)`                                                                                   |
-| Unknown JSON fields rejected   | ✅     | `decoder.DisallowUnknownFields()`                                                                                                |
-| Single JSON object enforced    | ✅     | Second decode must return `io.EOF`                                                                                               |
-| Required fields validated      | ✅     | `TestCreateEventRejectsInvalidRequests`                                                                                          |
-| Idempotency-Key length bounded | ✅     | 1–128 characters                                                                                                                 |
-| Endpoint URL validated         | ✅     | `internal/endpoints/endpoint.go` & `internal/security/ssrf.go` — absolute HTTP(S), no user info, private/internal/DNS SSRF guard |
-| Endpoint name bounded          | ✅     | 200 character limit                                                                                                              |
-
----
+| Check                                       | Status | Evidence                                                      |
+| ------------------------------------------- | ------ | ------------------------------------------------------------- |
+| Request body bounded                        | ✅     | `http.MaxBytesReader`                                         |
+| Unknown JSON fields rejected                | ✅     | `decoder.DisallowUnknownFields()`                             |
+| Exactly one JSON object enforced            | ✅     | Second decode must return `io.EOF`                            |
+| Required fields validated                   | ✅     | Event handler tests                                           |
+| Idempotency-Key bounded to 1-128 characters | ✅     | Request validation                                            |
+| Endpoint URL validated                      | ✅     | `internal/endpoints/endpoint.go`, `internal/security/ssrf.go` |
+| Endpoint name bounded to 200 characters     | ✅     | Request validation                                            |
 
 ## Outbound SSRF Protection
 
-| Check                                       | Status | Evidence                                                                                                                                            |
-| ------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Literal non-public & mapped IPs rejected    | ✅     | `TestValidateAddr` (`127.0.0.1`, `::1`, `::ffff:*`, RFC 1918, `169.254/16`, `0.0.0.0`, CGNAT)                                                       |
-| Internal/metadata hostnames rejected        | ✅     | `TestEndpointsRejectsSSRFOnCreateAndUpdate` (`localhost`, `metadata.google.internal`, `.internal`, `.local`)                                        |
-| DNS-resolved private targets rejected       | ✅     | `TestValidateURLWithResolverSSRF`, `TestLoadRejectsWebhookURLResolvingToPrivateIP`                                                                  |
-| PATCH `/v1/endpoints/{id}` SSRF rejected    | ✅     | `TestEndpointsRejectsSSRFOnCreateAndUpdate` (returns HTTP 400)                                                                                      |
-| Worker dialer blocks SSRF & DNS rebinding   | ✅     | `TestWorkerHTTPClientBlocksSSRFAndDNSRebinding` (`net.Dialer.Control`, `Proxy: nil`)                                                                |
-| Claim-time URL re-validation                | ✅     | `Worker.claim` validates endpoint URL before dispatch                                                                                               |
-| Allow-private override is explicit & global | ✅     | `RELAY_WEBHOOK_URL_ALLOW_PRIVATE` disables SSRF checks for every tenant; `TestEndpointsAllowPrivateConfiguration` covers endpoint create and update |
-
----
+| Check                                           | Status | Evidence                                                           |
+| ----------------------------------------------- | ------ | ------------------------------------------------------------------ |
+| Non-public and mapped IPs rejected              | ✅     | `TestValidateAddr`                                                 |
+| Internal and metadata hostnames rejected        | ✅     | Endpoint SSRF tests                                                |
+| DNS-resolved private targets rejected           | ✅     | Resolver and endpoint-load tests                                   |
+| Endpoint update SSRF rejected                   | ✅     | `TestEndpointsRejectsSSRFOnCreateAndUpdate`                        |
+| Worker dialer blocks SSRF and DNS rebinding     | ✅     | `TestWorkerHTTPClientBlocksSSRFAndDNSRebinding`                    |
+| Claim-time URL re-validation                    | ✅     | `Worker.claim`                                                     |
+| Private-network override is explicit and global | ⚠️     | `RELAY_WEBHOOK_URL_ALLOW_PRIVATE` disables checks for every tenant |
 
 ## Payload Limits
 
-| Check                       | Status | Evidence                          |
-| --------------------------- | ------ | --------------------------------- |
-| Event body ≤ 1 MiB          | ✅     | `maxEventBody = 1 << 20`          |
-| Attempt limit ≤ 100         | ✅     | `maxAttemptLimit = 100`           |
-| Event list limit ≤ 100      | ✅     | `maxEventListLimit = 100`         |
-| Response body drain bounded | ✅     | `io.LimitReader(resp.Body, 4096)` |
-
----
+| Check                           | Status | Evidence                          |
+| ------------------------------- | ------ | --------------------------------- |
+| Event body limited to 1 MiB     | ✅     | `maxEventBody = 1 << 20`          |
+| Attempt limit bounded to 100    | ✅     | `maxAttemptLimit = 100`           |
+| Event list limit bounded to 100 | ✅     | `maxEventListLimit = 100`         |
+| Response body drain bounded     | ✅     | `io.LimitReader(resp.Body, 4096)` |
 
 ## Webhook Signing
 
-| Check                         | Status | Evidence                                                  |
-| ----------------------------- | ------ | --------------------------------------------------------- |
-| HMAC-SHA256 signing           | ✅     | `internal/security/signature.go`                          |
-| Constant-time verify          | ✅     | `hmac.Equal`                                              |
-| Tampered body rejected        | ✅     | `TestVerifyRejectsTamperedBody`                           |
-| Wrong secret rejected         | ✅     | `TestVerifyRejectsWrongSecret`                            |
-| Stale timestamp rejected      | ✅     | `VerifyWithFreshness` in `internal/security/signature.go` |
-| Secret never logged           | ✅     | No `slog` call includes `signing_secret`                  |
-| Secret never in API responses | ✅     | `json:"-"` on the field                                   |
-
----
+| Check                                   | Status | Evidence                              |
+| --------------------------------------- | ------ | ------------------------------------- |
+| HMAC-SHA256 signing                     | ✅     | `internal/security/signature.go`      |
+| Constant-time verification              | ✅     | `hmac.Equal`                          |
+| Tampered body and wrong secret rejected | ✅     | Signature tests                       |
+| Stale timestamp rejected                | ✅     | `VerifyWithFreshness`                 |
+| Signing secret never logged or returned | ✅     | Logging and JSON serialization checks |
 
 ## Graceful Shutdown
 
-| Check                             | Status | Evidence                                                            |
-| --------------------------------- | ------ | ------------------------------------------------------------------- |
-| HTTP `Shutdown` on SIGTERM        | ✅     | `cmd/relay/main.go` — 10s timeout                                   |
-| Worker waits for in-flight        | ✅     | `Worker.Run` uses `sync.WaitGroup`                                  |
-| In-flight delivery retains lease  | ✅     | `TestWorkerIntegrationCancellationPreservesRecoverableDelivery`     |
-| Worker stops on ctx cancel        | ✅     | `TestWorkerIntegrationRunStopsOnCancellation`                       |
-| Whole-process shutdown under load | ⚠️     | Composition tested piecewise; no end-to-end SIGTERM-under-load test |
+| Check                                    | Status | Evidence                                      |
+| ---------------------------------------- | ------ | --------------------------------------------- |
+| HTTP server shuts down on SIGTERM        | ✅     | `cmd/relay/main.go`, 10-second timeout        |
+| Worker waits for in-flight goroutines    | ✅     | `Worker.Run` uses `sync.WaitGroup`            |
+| Worker stops on context cancellation     | ✅     | `TestWorkerIntegrationRunStopsOnCancellation` |
+| Whole-process SIGTERM behavior exercised | ✅     | Real-process shutdown tests, PR #238          |
+| Interrupted attempt accounting handled   | ✅     | PR #241                                       |
 
----
+Whole-process shutdown under load is covered by real-process SIGTERM tests (#238). These tests are platform-dependent, skip on Windows, and require `MONGODB_TEST_URI`.
+
+On shutdown, in-flight attempts are cancelled. Where the outcome can be determined, the attempt is recorded and the delivery is returned to pending with a retry scheduled (#241). If the outcome cannot be determined, lease expiry allows another worker to reclaim the delivery. This preserves at-least-once semantics. Downstream consumers should therefore be idempotent.
 
 ## MongoDB Outage
 
-| Check                           | Status | Evidence                                                    |
-| ------------------------------- | ------ | ----------------------------------------------------------- |
-| Startup fails fast on empty URI | ✅     | `internal/database/mongo.go`                                |
-| Startup ping has 5s timeout     | ✅     | `SetServerSelectionTimeout(5 * time.Second)`                |
-| Startup ping cleans up client   | ✅     | `internal/database/mongo.go` — `client.Disconnect` on error |
-| Handlers return 503 on error    | ✅     | `TestInspectionGetEventStorageFailure`                      |
-| No internal error leakage       | ✅     | `TestInspectionIntegrationAttemptsDoNotLeakInternalErrors`  |
-| Handler recovers after outage   | ✅     | `TestHandlerRecoversFromMongoOutage`                        |
-| Worker survives outage          | ✅     | `TestWorkerRecoversFromMongoOutage`                         |
-| Worker resumes after outage     | ✅     | `TestWorkerRecoversFromMongoOutage`                         |
-| Delivery state preserved        | ✅     | `TestWorkerRecoversFromMongoOutage`                         |
-
----
+| Check                                    | Status | Evidence                             |
+| ---------------------------------------- | ------ | ------------------------------------ |
+| Startup fails fast on empty URI          | ✅     | `internal/database/mongo.go`         |
+| Startup ping has a 5-second timeout      | ✅     | Mongo client configuration           |
+| Startup ping cleans up client on error   | ✅     | `client.Disconnect`                  |
+| Handlers return 503 on storage errors    | ✅     | Handler integration tests            |
+| Internal errors are not leaked           | ✅     | Inspection handler tests             |
+| Handler recovers after outage            | ✅     | `TestHandlerRecoversFromMongoOutage` |
+| Worker survives and resumes after outage | ✅     | `TestWorkerRecoversFromMongoOutage`  |
+| Delivery state preserved                 | ✅     | Worker outage integration tests      |
 
 ## Health Endpoints
 
-| Check                                 | Status | Evidence                                              |
-| ------------------------------------- | ------ | ----------------------------------------------------- |
-| `/healthz` returns 200                | ✅     | `TestLivenessReturnsOK`                               |
-| `/healthz` rejects non-GET            | ✅     | `TestLivenessRejectsNonGET`                           |
-| `/healthz` independent of Mongo       | ✅     | `TestLivenessDoesNotDependOnMongo`                    |
-| `/readyz` returns 200 when Mongo up   | ✅     | `TestReadinessReturnsOKWhenMongoReachable`            |
-| `/readyz` returns 503 when Mongo down | ✅     | `TestReadinessReturnsUnavailableWhenMongoUnreachable` |
-| `/readyz` rejects non-GET             | ✅     | `TestReadinessRejectsNonGET`                          |
-| No internal detail leaked             | ✅     | `TestHealthResponsesDoNotLeakInternalDetails`         |
-
----
+| Check                                   | Status | Evidence                                      |
+| --------------------------------------- | ------ | --------------------------------------------- |
+| `/healthz` returns 200                  | ✅     | `TestLivenessReturnsOK`                       |
+| `/healthz` independent of MongoDB       | ✅     | `TestLivenessDoesNotDependOnMongo`            |
+| `/readyz` reflects MongoDB availability | ✅     | Readiness integration tests                   |
+| Both endpoints reject non-GET requests  | ✅     | Health handler tests                          |
+| Responses do not leak internal details  | ✅     | `TestHealthResponsesDoNotLeakInternalDetails` |
 
 ## Confirmed Limitations
 
-These are known gaps, not bugs. They are documented so operators can
-plan around them.
+These are known constraints, not necessarily defects. Operators should account for them during deployment and capacity planning.
 
 ### Per-endpoint rate limits are per-process by default
 
-Endpoints support an optional `rate_limit_rps` field enforced by a per-endpoint token bucket. By default the bucket is in-memory and local to each Relay process (`internal/delivery/ratelimit.go`). Deploying `N` Relay replicas behind a load balancer allows an effective outbound rate of up to `N × rate_limit_rps` per endpoint.
+Endpoints support an optional `rate_limit_rps` field. By default, the token bucket is in-memory and local to each Relay process. Deploying `N` replicas can allow an aggregate outbound rate of up to `N × rate_limit_rps` per endpoint.
 
-Set `RELAY_CLUSTER_RATE_LIMIT=true` to coordinate the bucket across instances via the `rate_limits` collection in MongoDB (`internal/delivery/ratelimit_mongo.go`). In this mode the configured rate is enforced in aggregate across all Relay instances. See the "Rate Limit Coordination" section below for schema, atomicity, and failure behavior.
+Set `RELAY_CLUSTER_RATE_LIMIT=true` to coordinate the bucket across instances through MongoDB's `rate_limits` collection.
+
+### Cluster rate limiting is fail-open
+
+If MongoDB is unavailable, the Mongo-backed limiter falls back to a process-local limiter and logs a warning. The aggregate rate can temporarily exceed the configured limit until MongoDB recovers. This is intentional because rate limiting is a fairness mechanism, not a security boundary.
 
 ### No automatic replay of terminal failures
 
-Deliveries that exhaust `max_attempts` reach `failed` and stay there.
-Recovery requires an operator to issue `POST /v1/events/{id}/replay`
-after the downstream recovers. No automatic retry beyond the configured
-attempt count.
+Deliveries that exhaust `max_attempts` reach `failed` and remain there. Recovery requires an operator to call `POST /v1/events/{id}/replay` after the downstream service recovers.
 
 ### No cross-region MongoDB failover
 
-Relay uses a single MongoDB connection. If the primary is unreachable,
-the driver fails over only within the configured replica set. Geo-
-redundant deployments require MongoDB-level configuration.
+Relay relies on the configured MongoDB replica-set topology. Geo-redundant deployments require MongoDB-level architecture and configuration.
 
-### Whole-process shutdown under load is untested
+### No endpoint-specific HTTP status-class metrics
 
-Individual components are tested, but the composed behavior — SIGTERM
-mid-delivery with many in-flight requests — is not covered by an
-automated test. The design is expected to work (the HTTP server calls
-`Shutdown`, the worker drains, in-flight deliveries retain leases), but
-this path has not been exercised under load.
+Metrics distinguish delivery outcomes but do not provide a complete breakdown by downstream HTTP status class. Detailed status codes are available in delivery attempts and structured logs.
 
-### No authentication for `/healthz` and `/readyz`
+### Health endpoints are unauthenticated
 
-By design. Kubernetes probes and load balancers need unauthenticated
-access. The responses contain only `service`, `status`, and `database`
-fields — no sensitive data.
-
-### No metrics for endpoint-specific error classes
-
-`relay_deliveries_per_endpoint` distinguishes outcomes by status
-(`delivered`, `failed`, etc.), but not by HTTP status class. A
-downstream returning `500` and a downstream returning `503` look the
-same. Detailed status codes are visible in `delivery_attempts` and
-structured logs, not in metrics.
-
----
+`/healthz` and `/readyz` are public by design for orchestrator probes and load balancers. Responses contain only service health and database status.
 
 ## Rate Limit Coordination
 
-Per-endpoint `rate_limit_rps` is enforced process-locally by default (`internal/delivery/ratelimit.go`). Set `RELAY_CLUSTER_RATE_LIMIT=true` to coordinate across Relay instances via a `rate_limits` collection in MongoDB (`internal/delivery/ratelimit_mongo.go`).
+Per-endpoint `rate_limit_rps` is process-local by default. Set `RELAY_CLUSTER_RATE_LIMIT=true` to coordinate limits across Relay instances through MongoDB's `rate_limits` collection.
 
 | Check                                         | Status | Evidence                                                             |
 | --------------------------------------------- | ------ | -------------------------------------------------------------------- |
-| Two instances share a single token bucket     | ✅     | `TestWorkerIntegrationClusterRateLimitSharedAcrossInstances`         |
-| Aggregate rate bounded by the configured rate | ✅     | Same test: 2 workers, 5 rps, 20 deliveries, at most 18 over 2s       |
-| Deferred deliveries don't consume an attempt  | ✅     | `TestWorkerIntegrationClusterRateLimitDeferredDoesNotConsumeAttempt` |
-| Failure mode falls back to the local limiter  | ✅     | `TestMongoRateLimiterFallsBackToLocalOnMongoError`                   |
-| Local (default) behavior unchanged            | ✅     | Existing `TestWorkerIntegrationRateLimitEnforced`                    |
-| Multi-instance vs single-instance benchmark   | ✅     | `bench/runner.go` with `--worker-instances N --cluster-rate-limit`   |
+| Two instances share one token bucket          | ✅     | `TestWorkerIntegrationClusterRateLimitSharedAcrossInstances`         |
+| Aggregate rate bounded by configured rate     | ✅     | Same integration test                                                |
+| Deferred deliveries do not consume an attempt | ✅     | `TestWorkerIntegrationClusterRateLimitDeferredDoesNotConsumeAttempt` |
+| MongoDB error falls back to local limiter     | ✅     | `TestMongoRateLimiterFallsBackToLocalOnMongoError`                   |
+| Local default behavior unchanged              | ✅     | Existing local limiter integration test                              |
 
-### Schema
+### Schema and atomicity
 
-The `rate_limits` collection holds one document per endpoint:
+The `rate_limits` collection stores one document per endpoint, including token balance, capacity, configured rate and refill timestamps. The collection is created on first use. Refill and decrement happen in one atomic `findOneAndUpdate` using an aggregation pipeline. MongoDB 5.0 or later is required.
 
-```text
-{
-  _id: <endpoint ObjectID>,
-  tokens: float,
-  capacity: float,
-  rps: float,
-  last_refill: timestamp,
-  updated_at: timestamp
-}
-```
-
-The collection is created on first use. No index setup is required.
-
-### Atomicity
-
-Refill and decrement happen in a single `findOneAndUpdate` using an aggregation pipeline (MongoDB 5.0+). Concurrent instances cannot independently consume the full bucket capacity: each `allow()` call is a single atomic read-modify-write against the shared document.
-
-Burst semantics match the local limiter: capacity equals `rps`, allowing a one-second burst. Long-run throughput is bounded by the configured rate in aggregate.
+Burst capacity equals the configured requests-per-second value. Long-run throughput is bounded by the configured aggregate rate while the Mongo-backed limiter is available.
 
 ### Failure behavior
 
-If MongoDB is unavailable, `mongoRateLimiter.allow` falls back to a process-local token bucket and logs a warning. The worker keeps delivering. The aggregate rate may temporarily exceed the configured limit until MongoDB recovers. Monitor the `rate limiter mongo error` log entries to detect this condition.
-
-This is fail-open by design: rate limiting is a fairness mechanism, not a security boundary. Failing closed (stopping delivery) during a MongoDB outage is worse than briefly exceeding the rate limit.
+When MongoDB is unavailable, the limiter falls back to a process-local token bucket and logs a warning. Delivery continues, but the aggregate rate may temporarily exceed the configured limit. Monitor `rate limiter mongo error` log entries.
 
 ## Operational Procedures
 
 ### MongoDB outage
 
-**Detection.**
+**Detection:** `/readyz` returns 503; `relay_worker_processing_errors_total` increases; handler logs report query failures.
 
-- `/readyz` returns 503.
-- `relay_worker_processing_errors_total` climbs.
-- Handlers log `query failed` lines with generic error types.
+**Behavior:** Handlers return 503. The worker continues polling. Deliveries whose state cannot be confirmed are recovered through lease expiry. Polling resumes when MongoDB is reachable.
 
-**Behavior.**
-
-- Handlers return 503 with `temporarily unavailable` messages. No data
-  is lost; requests simply fail.
-- The worker keeps polling. Each poll fails fast with a server-selection
-  timeout.
-- In-flight deliveries retain their leases. When MongoDB comes back,
-  they are reclaimed on lease expiry.
-- Once MongoDB is reachable, the next poll cycle succeeds. No process
-  restart needed.
-
-**Recovery.**
+**Recovery:**
 
 1. Restore MongoDB availability.
 2. Confirm `/readyz` returns 200.
-3. Confirm `relay_worker_processing_errors_total` stops incrementing.
-4. Verify deliveries resume in `/v1/events/{id}/deliveries`.
+3. Confirm worker processing errors stop increasing.
+4. Verify deliveries resume through `/v1/events/{id}/deliveries`.
 
 ### Worker stalled
 
-**Detection.**
+**Detection:** `time() - relay_worker_last_processed_timestamp_seconds > 60` or `relay_deliveries_oldest_pending_seconds` continues to grow.
 
-- `time() - relay_worker_last_processed_timestamp_seconds > 60`.
-- `relay_deliveries_oldest_pending_seconds` grows.
-
-**Behavior.**
-
-- If the worker process is dead, the orchestrator restarts it. On
-  restart, expired leases are reclaimed.
-- If the worker is alive but stuck, the timestamp goes stale while the
-  process continues.
-
-**Recovery.**
+**Recovery:**
 
 1. Inspect logs for panics or repeated errors.
 2. Verify MongoDB reachability.
-3. Restart the process if the loop has deadlocked. No delivery state is
-   lost — in-flight deliveries keep their leases and recover naturally.
+3. Restart the process if the worker loop is stuck.
+4. Verify pending deliveries are reclaimed and processed.
 
 ### Delivery backlog growth
 
-**Detection.**
+**Detection:** `relay_deliveries_oldest_pending_seconds` exceeds the operational threshold or `relay_worker_in_flight_deliveries` remains at the concurrency cap.
 
-- `relay_deliveries_oldest_pending_seconds` exceeds a threshold.
-- `relay_worker_in_flight_deliveries` sits at the concurrency cap.
+**Recovery:**
 
-**Behavior.**
-
-- Throughput is bounded by `RELAY_WORKER_CONCURRENCY / average_latency`.
-- A slow endpoint can consume capacity that faster endpoints could use.
-
-**Recovery.**
-
-1. Identify the slow endpoint via `relay_deliveries_per_endpoint`.
-2. If a single endpoint is failing, disable it via
-   `DELETE /v1/endpoints/{id}` to unblock the queue.
-3. Raise `RELAY_WORKER_CONCURRENCY` if the host can sustain it.
-4. Add another Relay instance behind a load balancer (note that
-   per-endpoint `rate_limit_rps` is enforced per process, so `N`
-   instances allow an aggregate rate of up to `N × rate_limit_rps`).
+1. Identify slow endpoints using `relay_deliveries_per_endpoint` and delivery-attempt records.
+2. Investigate downstream latency and retry volume.
+3. Increase `RELAY_WORKER_CONCURRENCY` only after checking host and MongoDB capacity.
+4. Add Relay instances only after considering cluster rate-limit configuration and database contention.
 
 ### Manual replay after recovery
 
-Terminal failures do not auto-recover. After a downstream service is
-confirmed healthy:
+Terminal failures do not automatically recover. After confirming that a downstream service is healthy:
 
 ```bash
 curl -X POST "http://relay:8080/v1/events/${EVENT_ID}/replay" \
-   -H "Authorization: Bearer ${RELAY_API_KEY}"
+  -H "Authorization: Bearer ${RELAY_API_KEY}"
 ```
 
-Replay resets the event's deliveries to `pending` with `attempts = 0`.
-The worker picks them up on the next poll.
+Replay resets the event's deliveries to pending with `attempts = 0`. The worker picks them up on a subsequent poll.
 
----
+## Benchmark Evidence
+
+See [`docs/benchmarks/mongo-contention.md`](benchmarks/mongo-contention.md). This is a local standalone-server benchmark, not a production capacity guarantee.
+
+In a 30-second mixed run at 400 offered events per second with 1,600 seeded pending deliveries, ingestion remained near 400/s while delivery throughput declined. One run measured 134.70 deliveries/s overall and ended with 9,559 queued deliveries. From an empty queue at the same offered rate, delivery measured 399.87/s. These observations show that backlog depth and accumulated database history materially affect the tested workload. They do not establish a universal capacity limit.
 
 ## Release Checklist
 
@@ -307,13 +210,11 @@ Before cutting a release:
 - [ ] `go build ./...` passes.
 - [ ] `go vet ./...` passes.
 - [ ] `go test -count=1 ./...` passes.
-- [ ] MongoDB integration tests pass against a fresh container:
-      `MONGODB_TEST_URI=mongodb://localhost:27017 go test -count=1 ./...`
-- [ ] Outage integration tests pass:
-      `MONGODB_TEST_CONTAINER=relay-mongo go test -count=1 -run Outage ./...`
+- [ ] MongoDB integration tests pass against a fresh test instance.
+- [ ] Outage integration tests pass.
 - [ ] `git diff --check` reports no whitespace issues.
-- [ ] `.env.example` reflects every environment variable read by
-      `internal/config`.
-- [ ] `README.md` describes any new configuration or behavior.
+- [ ] `.env.example` reflects every environment variable read by `internal/config`.
+- [ ] Docker Compose forwards supported environment variables.
+- [ ] `README.md` describes new configuration and behavior.
 - [ ] `docs/observability.md` reflects the current metric set.
 - [ ] Release notes describe behavioral changes.
