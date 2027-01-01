@@ -23,17 +23,18 @@ func setValidEnvironment(t *testing.T) {
 		"RELAY_TRACING_SAMPLE_RATE":         "",
 		"RELAY_OTEL_EXPORTER_OTLP_ENDPOINT": "",
 
-		"APP_ENV":                      "development",
-		"PORT":                         "8080",
-		"MONGODB_URI":                  "mongodb://localhost:27017",
-		"MONGODB_DATABASE":             "relay",
-		"RELAY_API_KEY":                "0123456789abcdef0123456789abcdef",
-		"RELAY_LEGACY_TENANT_ID":       "test-tenant",
-		"RELAY_WEBHOOK_URL":            "",
-		"RELAY_WORKER_POLL_SECONDS":    "2",
-		"RELAY_WORKER_CONCURRENCY":     "4",
-		"RELAY_WEBHOOK_SIGNING_SECRET": "",
-		"RELAY_METRICS_API_KEY":        "metrics-operator-key-0123456789abcdef",
+		"APP_ENV":                       "development",
+		"PORT":                          "8080",
+		"MONGODB_URI":                   "mongodb://localhost:27017",
+		"MONGODB_DATABASE":              "relay",
+		"RELAY_API_KEY":                 "0123456789abcdef0123456789abcdef",
+		"RELAY_LEGACY_TENANT_ID":        "test-tenant",
+		"RELAY_WEBHOOK_URL":             "",
+		"RELAY_METRICS_REFRESH_SECONDS": "",
+		"RELAY_WORKER_POLL_SECONDS":     "2",
+		"RELAY_WORKER_CONCURRENCY":      "4",
+		"RELAY_WEBHOOK_SIGNING_SECRET":  "",
+		"RELAY_METRICS_API_KEY":         "metrics-operator-key-0123456789abcdef",
 	}
 
 	for key, value := range values {
@@ -139,6 +140,23 @@ func TestLoadDefaultsWorkerConcurrency(t *testing.T) {
 			"WorkerConcurrency = %d, want default 4",
 			cfg.WorkerConcurrency,
 		)
+	}
+}
+
+func TestMetricsRefreshSeconds(t *testing.T) {
+	setValidEnvironment(t)
+	for raw, want := range map[string]int{"": 15, " 1 ": 1, "300": 300} {
+		t.Setenv("RELAY_METRICS_REFRESH_SECONDS", raw)
+		cfg, err := Load()
+		if err != nil || cfg.MetricsRefreshSeconds != want {
+			t.Fatalf("refresh %q = %d, %v, want %d", raw, cfg.MetricsRefreshSeconds, err, want)
+		}
+	}
+	for _, raw := range []string{"0", "-1", "301", "15s"} {
+		t.Setenv("RELAY_METRICS_REFRESH_SECONDS", raw)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "RELAY_METRICS_REFRESH_SECONDS") {
+			t.Fatalf("expected refresh configuration error for %q, got %v", raw, err)
+		}
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/database"
@@ -70,6 +71,11 @@ func measure(ctx context.Context, db *mongo.Database, id string, m *monitor, r *
 		Concurrency: c.Workers, PollInterval: time.Second * time.Duration(c.Workers) / time.Duration(c.Rate),
 		RequestTimeout: 10 * time.Second, LeaseDuration: 30 * time.Second, AllowPrivateWebhookURLs: true, Logger: logger,
 	})
+	var metricsHandler *handlers.MetricsHandler
+	if c.Scrapes > 0 {
+		metricsHandler = handlers.NewMetricsHandler(events, attempts, rows).WithWorkerHealth(worker)
+		metricsHandler.Register(mux)
+	}
 	before := sample(id)
 	initial := snapshot(ctx, db)
 	start := time.Now()
@@ -80,6 +86,19 @@ func measure(ctx context.Context, db *mongo.Database, id string, m *monitor, r *
 	workerCtx, cancel := context.WithCancel(ctx)
 	if c.Mode != "ingestion-only" {
 		wg.Go(func() { worker.Run(workerCtx) })
+	}
+	var refreshCommands atomic.Int64
+	if metricsHandler != nil {
+		wg.Go(func() {
+			refreshCtx := context.WithValue(workerCtx, metricsCommandKey{}, &refreshCommands)
+			metricsHandler.Run(refreshCtx, time.Duration(c.RefreshSeconds)*time.Second)
+		})
+		wg.Go(func() {
+			var commands atomic.Int64
+			scrapeCtx := context.WithValue(ctx, metricsCommandKey{}, &commands)
+			requests := scrape(scrapeCtx, mux, c, start, end)
+			r.Scrape = &scrapeMetrics{metrics: requests, Commands: commands.Load()}
+		})
 	}
 	if c.Mode != "delivery-only" {
 		wg.Go(func() { r.Ingest = ingest(ctx, mux, c, start, end) })
@@ -92,6 +111,9 @@ func measure(ctx context.Context, db *mongo.Database, id string, m *monitor, r *
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if r.Scrape != nil {
+		r.Scrape.RefreshCommands = refreshCommands.Load()
 	}
 	r.Server = delta(initial, snapshot(ctx, db))
 	r.Resources = usageDelta(before, sample(id))
@@ -187,12 +209,31 @@ func attemptErrors(ctx context.Context, col *mongo.Collection, d *metrics) error
 // Absolute deadlines keep overload visible. A full handler pool drops that
 // arrival instead of slowing the producer and hiding the offered load.
 func ingest(ctx context.Context, h http.Handler, c config, start, end time.Time) *metrics {
+	ctx = tenant.WithTenant(ctx, tid)
+	return requests(ctx, h, c, start, end, http.StatusAccepted, func(ctx context.Context, i int) *http.Request {
+		body := fmt.Sprintf(`{"source":"bench","event_type":"bench.delivery","data":{"n":%d}}`, i)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/events", strings.NewReader(body))
+		req.Header.Set("Idempotency-Key", "live-"+strconv.Itoa(i))
+		return req
+	})
+}
+
+func scrape(ctx context.Context, h http.Handler, c config, start, end time.Time) *metrics {
+	c.Rate = c.Scrapes
+	return requests(ctx, h, c, start, end, http.StatusOK, func(ctx context.Context, _ int) *http.Request {
+		return httptest.NewRequestWithContext(ctx, http.MethodGet, "/metrics", nil)
+	})
+}
+
+// Use the same open-loop schedule and a separate concurrency bound per path.
+func requests(ctx context.Context, h http.Handler, c config, start, end time.Time, want int,
+	request func(context.Context, int) *http.Request,
+) *metrics {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var times []time.Duration
 	s := &metrics{Target: c.Rate * c.Seconds}
 	slots := make(chan struct{}, c.Ingesters)
-	ctx = tenant.WithTenant(ctx, tid)
 	for i := 0; i < s.Target; i++ {
 		due := start.Add(time.Second * time.Duration(i) / time.Duration(c.Rate))
 		if wait := time.Until(due); wait > 0 {
@@ -208,11 +249,9 @@ func ingest(ctx context.Context, h http.Handler, c config, start, end time.Time)
 		case slots <- struct{}{}:
 			wg.Go(func() {
 				defer func() { <-slots }()
-				body := fmt.Sprintf(`{"source":"bench","event_type":"bench.delivery","data":{"n":%d}}`, i)
 				reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
-				req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/v1/events", strings.NewReader(body))
-				req.Header.Set("Idempotency-Key", "live-"+strconv.Itoa(i))
+				req := request(reqCtx, i)
 				w := httptest.NewRecorder()
 				begin := time.Now()
 				h.ServeHTTP(w, req)
@@ -220,8 +259,11 @@ func ingest(ctx context.Context, h http.Handler, c config, start, end time.Time)
 				mu.Lock()
 				defer mu.Unlock()
 				s.Started++
-				if w.Code != http.StatusAccepted {
+				if w.Code != want {
 					s.Errors++
+					if w.Code == http.StatusServiceUnavailable {
+						s.Unavailable++
+					}
 					if reqCtx.Err() == context.DeadlineExceeded {
 						s.Timeouts++
 					}

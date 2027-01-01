@@ -15,19 +15,20 @@ import (
 )
 
 type Config struct {
-	Environment          string
-	Port                 string
-	MongoURI             string
-	MongoDatabase        string
-	RelayAPIKey          string
-	RelayMetricsAPIKey   string
-	WebhookURL           string
-	WorkerPollSeconds    int
-	WorkerConcurrency    int
-	WebhookSigningSecret string
-	TracingEnabled       bool
-	OTLPEndpoint         string
-	TracingSampleRate    float64
+	Environment           string
+	Port                  string
+	MongoURI              string
+	MongoDatabase         string
+	RelayAPIKey           string
+	RelayMetricsAPIKey    string
+	MetricsRefreshSeconds int
+	WebhookURL            string
+	WorkerPollSeconds     int
+	WorkerConcurrency     int
+	WebhookSigningSecret  string
+	TracingEnabled        bool
+	OTLPEndpoint          string
+	TracingSampleRate     float64
 
 	// AllowPrivateWebhookURLs permits RFC 1918, loopback, link-local, and
 	// internal endpoint destinations across bootstrap validation, endpoint
@@ -184,6 +185,11 @@ func loadWithResolver(resolver security.Resolver) (Config, error) {
 				)
 			}
 		}
+	}
+
+	cfg.MetricsRefreshSeconds, err = strconv.Atoi(getEnv("RELAY_METRICS_REFRESH_SECONDS", "15"))
+	if err != nil || cfg.MetricsRefreshSeconds < 1 || cfg.MetricsRefreshSeconds > 300 {
+		return Config{}, errors.New("RELAY_METRICS_REFRESH_SECONDS must be between 1 and 300")
 	}
 
 	cfg.WorkerPollSeconds, err = strconv.Atoi(

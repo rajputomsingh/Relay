@@ -1,11 +1,14 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -80,6 +83,15 @@ type mongoMetricsStore struct {
 type MetricsHandler struct {
 	store  metricsStore
 	health workerHealth
+	latest atomic.Pointer[publishedMetrics]
+}
+
+// The bytes and their lifetime belong to one completed refresh. Neither
+// is mutated once published, even if a scrape outlives the next refresh.
+type publishedMetrics struct {
+	body        []byte
+	publishedAt time.Time
+	maxAge      time.Duration
 }
 
 type durationAggregation struct {
@@ -123,6 +135,52 @@ func (h *MetricsHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/metrics", h.serve)
 }
 
+// Run refreshes the database metrics once at startup and then on a single
+// ticker. Slow reads cannot overlap or block scrapes.
+func (h *MetricsHandler) Run(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	failed := false
+	for ctx.Err() == nil {
+		err := h.refresh(ctx, interval)
+		if err != nil && !failed && ctx.Err() == nil {
+			slog.Warn("metrics refresh failed", "error", err)
+		}
+		failed = err != nil
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (h *MetricsHandler) refresh(ctx context.Context, interval time.Duration) error {
+	deadline := time.Now().Add(min(interval, metricsTimeout))
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	snapshot, err := h.store.Snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	var body bytes.Buffer
+	writeMetrics(&body, snapshot)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	published := time.Now()
+	if !published.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	h.latest.Store(&publishedMetrics{
+		body:        body.Bytes(),
+		publishedAt: published,
+		maxAge:      3 * interval,
+	})
+	return nil
+}
+
 // serve godoc
 // @Summary      Prometheus metrics
 // @Description  Exposes Prometheus metrics in text exposition format.
@@ -139,11 +197,8 @@ func (h *MetricsHandler) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), metricsTimeout)
-	defer cancel()
-
-	snapshot, err := h.store.Snapshot(ctx)
-	if err != nil {
+	current := h.latest.Load()
+	if current == nil || time.Since(current.publishedAt) >= current.maxAge {
 		http.Error(
 			w,
 			"metrics temporarily unavailable",
@@ -159,7 +214,9 @@ func (h *MetricsHandler) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 
-	writeMetrics(w, snapshot)
+	if _, err := w.Write(current.body); err != nil {
+		return
+	}
 	writeWorkerMetrics(w, h.health)
 }
 
@@ -427,7 +484,7 @@ func bucketSum(limitMS int64) bson.D {
 	}}
 }
 
-func writeMetrics(w http.ResponseWriter, snapshot metricsSnapshot) {
+func writeMetrics(w io.Writer, snapshot metricsSnapshot) {
 	_, _ = fmt.Fprintln(
 		w,
 		"# HELP relay_deliveries Number of delivery records grouped by status.",

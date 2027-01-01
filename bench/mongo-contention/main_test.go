@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -25,11 +26,15 @@ func TestLocalURI(t *testing.T) {
 }
 
 func TestLimits(t *testing.T) {
-	good := config{Mode: "mixed", Rate: 100, Seconds: 4, Workers: 4, Ingesters: 8, MaxPool: 8, Repeat: 1, Backlog: -1}
+	good := config{Mode: "mixed", Rate: 100, Seconds: 4, Workers: 4, Ingesters: 8, MaxPool: 8, Repeat: 1, Backlog: -1, RefreshSeconds: 15}
 	if err := good.validate(); err != nil {
 		t.Fatal(err)
 	}
 	for _, change := range []func(*config){
+		func(c *config) { c.Scrapes, c.RefreshSeconds = 1, 0 },
+		func(c *config) { c.Scrapes, c.RefreshSeconds = 1, 301 },
+		func(c *config) { c.Scrapes = -1 }, func(c *config) { c.Scrapes = 1001 },
+		func(c *config) { c.Scrapes = 1000; c.Seconds = 1001 },
 		func(c *config) { c.MinPool = 9 }, func(c *config) { c.MaxPool = 0 }, func(c *config) { c.Ingesters = 0 },
 		func(c *config) { c.Mode = "unknown" }, func(c *config) { c.Workers = 33 }, func(c *config) { c.Seconds = 0 },
 		func(c *config) { c.Rate = 0 }, func(c *config) { c.Backlog = -2 }, func(c *config) { c.Repeat = 0 },
@@ -133,6 +138,28 @@ func TestIngest(t *testing.T) {
 	past := ingest(t.Context(), h, c, now.Add(-time.Second), now)
 	if past.Skipped != 10 || past.Started != 0 || past.LatencyMS != nil {
 		t.Fatalf("%+v", past)
+	}
+}
+
+func TestScrape(t *testing.T) {
+	var count atomic.Int64
+	var m monitor
+	cmd := m.commands()
+	read := &event.CommandStartedEvent{CommandName: "aggregate"}
+	cmd.Started(t.Context(), read) // unrelated command
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/metrics" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		cmd.Started(r.Context(), read)
+		w.WriteHeader(http.StatusOK)
+	})
+	now := time.Now()
+	ctx := context.WithValue(t.Context(), metricsCommandKey{}, &count)
+	c := config{Rate: 10, Scrapes: 4, Seconds: 1, Ingesters: 4}
+	s := scrape(ctx, h, c, now.Add(-time.Second), now.Add(time.Minute))
+	if s.Success != 4 || s.Started != 4 || s.LatencyMS == nil || count.Load() != 4 {
+		t.Fatalf("scrapes = %+v, commands = %d", s, count.Load())
 	}
 }
 

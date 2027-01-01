@@ -271,10 +271,13 @@ func main() {
 		reconciler.DefaultConfig,
 		slog.Default(),
 	)
-	// Track both loops so their final database work can finish before disconnect.
+	// Stop background database work before disconnecting the client.
 	var background sync.WaitGroup
 	background.Go(func() { worker.Run(ctx) })
 	background.Go(func() { rec.Run(ctx) })
+	background.Go(func() {
+		metricsHandler.Run(ctx, time.Duration(cfg.MetricsRefreshSeconds)*time.Second)
+	})
 
 	// Start the HTTP server.
 	go func() {

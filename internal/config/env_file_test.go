@@ -16,6 +16,7 @@ var configEnvKeys = []string{
 	"MONGODB_DATABASE",
 	"RELAY_API_KEY",
 	"RELAY_METRICS_API_KEY",
+	"RELAY_METRICS_REFRESH_SECONDS",
 	"RELAY_LEGACY_TENANT_ID",
 	"RELAY_WEBHOOK_URL",
 	"RELAY_WEBHOOK_URL_ALLOW_PRIVATE",
@@ -88,6 +89,7 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 		"RELAY_API_KEY=0123456789abcdef0123456789abcdef",
 		"RELAY_LEGACY_TENANT_ID=test-tenant",
 		"RELAY_METRICS_API_KEY=metrics-operator-test-key-0123456789abcdef",
+		"RELAY_METRICS_REFRESH_SECONDS=30",
 		"RELAY_TRACING_ENABLED=true",
 		"RELAY_TRACING_SAMPLE_RATE=0.25",
 		"RELAY_OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318",
@@ -116,6 +118,9 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	}
 	if cfg.Port != "8080" {
 		t.Errorf("Port = %q, want 8080", cfg.Port)
+	}
+	if cfg.MetricsRefreshSeconds != 30 {
+		t.Errorf("MetricsRefreshSeconds = %d, want 30 from .env", cfg.MetricsRefreshSeconds)
 	}
 	if !cfg.TracingEnabled || cfg.TracingSampleRate != 0.25 || cfg.OTLPEndpoint != "http://collector:4318" {
 		t.Error("expected tracing settings from .env")

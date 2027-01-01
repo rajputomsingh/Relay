@@ -6,6 +6,7 @@ import (
 	"log"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -25,7 +26,14 @@ func quantiles(samples []time.Duration) *percentiles {
 	return &percentiles{q(50), q(95), q(99)}
 }
 
+type scrapeMetrics struct {
+	*metrics
+	Commands        int64
+	RefreshCommands int64
+}
+
 type metrics struct {
+	Unavailable                                          int `json:",omitempty"`
 	Target, Started, Success, Late, Errors, Timeouts     int
 	SuccessPerSec, ErrorPct, TimeoutPct                  float64
 	LatencyMS                                            *percentiles
@@ -116,12 +124,18 @@ func (m *monitor) poolMonitor() *event.PoolMonitor {
 	}}
 }
 
+// Count only driver commands from a tagged metrics operation on the shared pool.
+type metricsCommandKey struct{}
+
 // Observe the real worker without an extra query on its critical path. A claim
 // returns the delivery ID. Match that ID to the fenced status update, then
 // match the update to the acknowledgement by driver request ID.
 func (m *monitor) commands() *event.CommandMonitor {
 	return &event.CommandMonitor{
-		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+		Started: func(ctx context.Context, e *event.CommandStartedEvent) {
+			if count, ok := ctx.Value(metricsCommandKey{}).(*atomic.Int64); ok {
+				count.Add(1)
+			}
 			if e.CommandName != "findAndModify" && e.CommandName != "update" {
 				return
 			}
