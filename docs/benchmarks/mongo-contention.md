@@ -228,6 +228,63 @@ within-rate comparisons. A sustained soak with representative queue age,
 fan-out, retry traffic and downstream latency would be necessary for
 production sizing.
 
+## Metrics scrapes
+
+For [#247](https://github.com/rajputomsingh/Relay/issues/247), ingestion,
+delivery and metrics shared one MongoDB client. The driver counted command starts separately for
+requests (`Scrape.Commands`) and refreshes (`Scrape.RefreshCommands`).
+Each trial started with 4,096 pending deliveries. At four scrapes/s, the
+original handler issued 660 commands in 11 seconds. The snapshot handler
+issued **zero** during requests and 60 during four refreshes.
+
+These are in-process handler times for **successful, in-window** responses.
+Each cell in the first three rows is the median of three trial percentiles.
+The last two rows show individual trials with the default 15 s refresh.
+
+| Mode | Scrapes/s | Refresh | Before p50 / p95 / p99 ms | After p50 / p95 / p99 ms | Commands per trial, before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ingestion-only | 4 | 3 s | 30.859 / 55.558 / 126.298 | 0.009 / 0.027 / 0.113 | 660 → 60 |
+| delivery-only | 4 | 3 s | 30.846 / 44.761 / 62.404 | 0.013 / 0.034 / 0.066 | 660 → 60 |
+| mixed | 4 | 3 s | 33.333 / 71.476 / 116.709 | 0.020 / 0.052 / 0.124 | 660 → 60 |
+| mixed, 32 s (1) | 1 | 15 s | 32.012 / 45.642 / 73.628 | 0.012 / 0.116 / 0.291 | 480 → 45 |
+| mixed, 32 s (2) | 1 | 15 s | 30.835 / 56.736 / 59.852 | 0.012 / 0.062 / 0.073 | 480 → 45 |
+
+Across these 11 trials, 460/460 scrapes succeeded before and 449/460
+after. Scraping began alongside the first refresh. Each snapshot trial
+recorded one HTTP 503, consistent with [cold startup](../observability.md).
+No scrapes were skipped, timed out or finished late. Of 5,200 scheduled
+POSTs, 50 were skipped before and 21 after. One original mixed trial had a
+902.645 ms scrape p95. The host was shared and the runs were sequential,
+so avoid inferring ingestion or delivery speedups from these results.
+
+**Equal command count.** Repeating both 32 s trials at a 1 s refresh
+cost 480 commands per trial, all in the background. Each had 31 successes
+and one 503. Successful scrape p95 was 0.176 and 0.146 ms. Refreshing
+more often than scrapers poll can **increase** database work. Each process
+refreshes independently, even without scrapers.
+
+Raw trials are in [metrics-before.jsonl](../../bench/mongo-contention/metrics-before.jsonl)
+([benchmark only](https://github.com/rajputomsingh/Relay/commit/3d604d3661cfb9516de7b1e1dcb06f6757948450))
+and [metrics-after.jsonl](../../bench/mongo-contention/metrics-after.jsonl)
+([snapshots](https://github.com/rajputomsingh/Relay/commit/0786cc87ec3057079d99aadcd870e2786ac61b41)).
+The last two snapshot records are the equal-count control.
+Use the Docker setup below. These runs used Go 1.27.4 on darwin/arm64
+(M1 Max) and a local Docker wrapper that pinned MongoDB 7.0.32
+(`mongo@sha256:32979a1189dfdc44da3f5ed40d910495f5ad8f6f7f77556646f890a30b2d3f56`)
+with one CPU, 1 GiB memory and no swap.
+
+```sh
+export GOMAXPROCS=1
+measure_scrapes() {
+  go run ./bench/mongo-contention -workers 2 -rate 40 -backlog 4096 \
+    -ingesters 8 -max-pool 8 "$@"
+}
+# Omit -refresh-seconds on the original handler. Run the control only with snapshots.
+measure_scrapes -mode all -scrapes 4 -seconds 11 -repeat 3 -refresh-seconds 3
+measure_scrapes -mode mixed -scrapes 1 -seconds 32 -repeat 2
+measure_scrapes -mode mixed -scrapes 1 -seconds 32 -repeat 2 -refresh-seconds 1
+```
+
 ## Reproduce
 
 From the repository root, use the Go version in `go.mod` and a local Docker
