@@ -57,6 +57,10 @@ var version = "dev"
 // @in header
 // @name Authorization
 func main() {
+	run((*http.Server).ListenAndServe)
+}
+
+func run(serve func(*http.Server) error) {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	})))
@@ -283,7 +287,7 @@ func main() {
 	go func() {
 		slog.Info("starting HTTP server", "port", cfg.Port)
 
-		if err := server.ListenAndServe(); err != nil &&
+		if err := serve(server); err != nil &&
 			!errors.Is(err, http.ErrServerClosed) {
 			slog.Error("http server error", "error", err)
 			cancel()
