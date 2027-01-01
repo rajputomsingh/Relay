@@ -82,16 +82,6 @@ func TestShutdownWaitsForActiveDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	port := fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-
 	const apiKey = "shutdown-test-tenant-key-0123456789"
 	executable, err := os.Executable()
 	if err != nil {
@@ -101,7 +91,7 @@ func TestShutdownWaitsForActiveDelivery(t *testing.T) {
 	cmd.Dir = t.TempDir()
 	cmd.Env = append(os.Environ(),
 		"RELAY_SHUTDOWN_TEST_CHILD=1",
-		"APP_ENV=test", "PORT="+port,
+		"APP_ENV=test",
 		"MONGODB_URI="+uri, "MONGODB_DATABASE="+db.Name(),
 		"RELAY_API_KEY="+apiKey, "RELAY_LEGACY_TENANT_ID="+tenantID,
 		"RELAY_METRICS_API_KEY=shutdown-test-metrics-key-0123456789",
@@ -112,9 +102,7 @@ func TestShutdownWaitsForActiveDelivery(t *testing.T) {
 	)
 	var logs bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &logs, &logs
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	baseURL := startShutdownChild(t, cmd)
 	defer func() {
 		if cmd.ProcessState == nil {
 			_ = cmd.Process.Kill()
@@ -125,7 +113,6 @@ func TestShutdownWaitsForActiveDelivery(t *testing.T) {
 		}
 	}()
 
-	baseURL := "http://" + addr
 	httpClient := &http.Client{Timeout: time.Second}
 	waitForShutdownTestServer(t, ctx, httpClient, baseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/events",
@@ -215,11 +202,45 @@ func waitForShutdownTestServer(t *testing.T, ctx context.Context, client *http.C
 	}
 }
 
+// Pass an open listener to the child. Releasing a port before the child
+// starts lets another socket take it during database initialization.
+func startShutdownChild(t *testing.T, cmd *exec.Cmd) string {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	file, err := ln.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close both parent copies as soon as Start returns. Otherwise the
+	// port would still accept connections after the child shuts down.
+	defer func() { _ = file.Close() }()
+	cmd.ExtraFiles = []*os.File{file}
+	cmd.Env = append(cmd.Env, fmt.Sprintf("PORT=%d", ln.Addr().(*net.TCPAddr).Port))
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return "http://" + ln.Addr().String()
+}
+
 func TestRelayShutdownChild(t *testing.T) {
 	if os.Getenv("RELAY_SHUTDOWN_TEST_CHILD") != "1" {
 		t.Skip("subprocess entry point")
 	}
-	main()
+	// The first ExtraFiles entry is descriptor 3. FileListener duplicates
+	// it, so the server must own the only remaining copy.
+	file := os.NewFile(3, "shutdown-listener")
+	ln, err := net.FileListener(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	run(func(server *http.Server) error { return server.Serve(ln) })
 }
 
 // waitForChildExit waits for cmd.Wait() to return, up to timeout. If the
@@ -298,20 +319,6 @@ func TestSIGTERMStopsAcceptingNewRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Port allocation has a small race: between ln.Close() and the child
-	// binding, another process could take the port. This is the same
-	// pattern as TestShutdownWaitsForActiveDelivery. If it flakes, the
-	// child fails to start and the test reports it; retry manually.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	port := fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-
 	const apiKey = "sigterm-accept-tenant-key-0123456789"
 	executable, err := os.Executable()
 	if err != nil {
@@ -325,7 +332,7 @@ func TestSIGTERMStopsAcceptingNewRequests(t *testing.T) {
 	cmd.Dir = t.TempDir()
 	cmd.Env = append(os.Environ(),
 		"RELAY_SHUTDOWN_TEST_CHILD=1",
-		"APP_ENV=test", "PORT="+port,
+		"APP_ENV=test",
 		"MONGODB_URI="+uri, "MONGODB_DATABASE="+db.Name(),
 		"RELAY_API_KEY="+apiKey, "RELAY_LEGACY_TENANT_ID="+tenantID,
 		"RELAY_METRICS_API_KEY=sigterm-accept-metrics-key-0123456789",
@@ -335,9 +342,7 @@ func TestSIGTERMStopsAcceptingNewRequests(t *testing.T) {
 	)
 	var logs bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &logs, &logs
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	baseURL := startShutdownChild(t, cmd)
 	defer func() {
 		if cmd.ProcessState == nil {
 			_ = cmd.Process.Kill()
@@ -348,7 +353,6 @@ func TestSIGTERMStopsAcceptingNewRequests(t *testing.T) {
 		}
 	}()
 
-	baseURL := "http://" + addr
 	httpClient := &http.Client{Timeout: time.Second}
 	waitForShutdownTestServer(t, ctx, httpClient, baseURL)
 
@@ -509,15 +513,6 @@ func TestSIGTERMRecoveryBySecondProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port1 := fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-
 	const apiKey = "sigterm-recovery-tenant-key-0123456789"
 	executable, err := os.Executable()
 	if err != nil {
@@ -529,7 +524,7 @@ func TestSIGTERMRecoveryBySecondProcess(t *testing.T) {
 	child1.Dir = t.TempDir()
 	child1.Env = append(os.Environ(),
 		"RELAY_SHUTDOWN_TEST_CHILD=1",
-		"APP_ENV=test", "PORT="+port1,
+		"APP_ENV=test",
 		"MONGODB_URI="+uri, "MONGODB_DATABASE="+db.Name(),
 		"RELAY_API_KEY="+apiKey, "RELAY_LEGACY_TENANT_ID="+tenantID,
 		"RELAY_METRICS_API_KEY=sigterm-recovery-metrics-key-0123456789",
@@ -539,9 +534,7 @@ func TestSIGTERMRecoveryBySecondProcess(t *testing.T) {
 	)
 	var logs1 bytes.Buffer
 	child1.Stdout, child1.Stderr = &logs1, &logs1
-	if err := child1.Start(); err != nil {
-		t.Fatal(err)
-	}
+	baseURL1 := startShutdownChild(t, child1)
 	cleanupChild := func(cmd *exec.Cmd, logs *bytes.Buffer) {
 		if cmd.ProcessState == nil {
 			_ = cmd.Process.Kill()
@@ -553,7 +546,6 @@ func TestSIGTERMRecoveryBySecondProcess(t *testing.T) {
 	}
 	defer cleanupChild(child1, &logs1)
 
-	baseURL1 := "http://127.0.0.1:" + port1
 	httpClient := &http.Client{Timeout: time.Second}
 	waitForShutdownTestServer(t, ctx, httpClient, baseURL1)
 
@@ -657,20 +649,11 @@ func TestSIGTERMRecoveryBySecondProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ln2, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port2 := fmt.Sprint(ln2.Addr().(*net.TCPAddr).Port)
-	if err := ln2.Close(); err != nil {
-		t.Fatal(err)
-	}
-
 	child2 := exec.Command(executable, "-test.run=^TestRelayShutdownChild$")
 	child2.Dir = t.TempDir()
 	child2.Env = append(os.Environ(),
 		"RELAY_SHUTDOWN_TEST_CHILD=1",
-		"APP_ENV=test", "PORT="+port2,
+		"APP_ENV=test",
 		"MONGODB_URI="+uri, "MONGODB_DATABASE="+db.Name(),
 		"RELAY_API_KEY="+apiKey, "RELAY_LEGACY_TENANT_ID="+tenantID,
 		"RELAY_METRICS_API_KEY=sigterm-recovery-metrics-key-0123456789",
@@ -680,9 +663,7 @@ func TestSIGTERMRecoveryBySecondProcess(t *testing.T) {
 	)
 	var logs2 bytes.Buffer
 	child2.Stdout, child2.Stderr = &logs2, &logs2
-	if err := child2.Start(); err != nil {
-		t.Fatal(err)
-	}
+	startShutdownChild(t, child2)
 	defer cleanupChild(child2, &logs2)
 
 	// Poll the delivery until it is delivered (child 2 recovers it).
@@ -703,6 +684,16 @@ func TestSIGTERMRecoveryBySecondProcess(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+
+	// recordSuccess sets StatusDelivered before processOne's
+	// deferred attempt write. A clean shutdown waits for that write.
+	if err := child2.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForChildExit(t, child2, &logs2, 30*time.Second, "child 2 after SIGTERM"); err != nil {
+		t.Fatalf("child 2 did not exit cleanly: %v\n%s", err, &logs2)
+	}
+
 	// After recovery, delivery_attempts must have 2 rows: one from the
 	// interrupted child 1 attempt, one from child 2's successful attempt.
 	// (The delivery-level Attempts counter tracks only attempts that went
@@ -724,13 +715,5 @@ func TestSIGTERMRecoveryBySecondProcess(t *testing.T) {
 	// the test's state assertions would pass for the wrong reason.
 	if hits := receiverBHits.Load(); hits != 1 {
 		t.Errorf("receiverB hits = %d; want 1 (child 2 must perform a new delivery attempt)", hits)
-	}
-
-	// Clean shutdown of child 2.
-	if err := child2.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	if err := waitForChildExit(t, child2, &logs2, 30*time.Second, "child 2 after SIGTERM"); err != nil {
-		t.Fatalf("child 2 did not exit cleanly: %v\n%s", err, &logs2)
 	}
 }
