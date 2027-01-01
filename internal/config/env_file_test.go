@@ -20,6 +20,9 @@ var configEnvKeys = []string{
 	"RELAY_WEBHOOK_URL",
 	"RELAY_WEBHOOK_URL_ALLOW_PRIVATE",
 	"RELAY_CLUSTER_RATE_LIMIT",
+	"RELAY_TRACING_ENABLED",
+	"RELAY_TRACING_SAMPLE_RATE",
+	"RELAY_OTEL_EXPORTER_OTLP_ENDPOINT",
 	"RELAY_WORKER_POLL_SECONDS",
 	"RELAY_WORKER_CONCURRENCY",
 	"RELAY_WEBHOOK_SIGNING_SECRET",
@@ -85,6 +88,9 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 		"RELAY_API_KEY=0123456789abcdef0123456789abcdef",
 		"RELAY_LEGACY_TENANT_ID=test-tenant",
 		"RELAY_METRICS_API_KEY=metrics-operator-test-key-0123456789abcdef",
+		"RELAY_TRACING_ENABLED=true",
+		"RELAY_TRACING_SAMPLE_RATE=0.25",
+		"RELAY_OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318",
 	}, "\n"))
 
 	cfg, err := Load()
@@ -110,6 +116,9 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	}
 	if cfg.Port != "8080" {
 		t.Errorf("Port = %q, want 8080", cfg.Port)
+	}
+	if !cfg.TracingEnabled || cfg.TracingSampleRate != 0.25 || cfg.OTLPEndpoint != "http://collector:4318" {
+		t.Error("expected tracing settings from .env")
 	}
 	if cfg.LegacyTenantIDValue != "test-tenant" {
 		t.Errorf("LegacyTenantIDValue = %q, want test-tenant", cfg.LegacyTenantIDValue)
