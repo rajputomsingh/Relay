@@ -7,8 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +16,10 @@ import (
 
 	relay "github.com/rajputomsingh/relay/sdk-go"
 )
+
+func testForwarder(target, secret string) listenForwarder {
+	return listenForwarder{client: http.DefaultClient, target: target, secret: secret, out: io.Discard}
+}
 
 func TestForwardPostsWithSignature(t *testing.T) {
 	var (
@@ -39,7 +43,7 @@ func TestForwardPostsWithSignature(t *testing.T) {
 
 	ev := relay.EventInspection{ID: "evt_test123", Source: "test", EventType: "test.ping"}
 	secret := "test-signing-secret-not-real-1234567890"
-	if err := forward(context.Background(), srv.URL, secret, ev); err != nil {
+	if err := testForwarder(srv.URL, secret).forward(context.Background(), ev); err != nil {
 		t.Fatalf("forward: %v", err)
 	}
 	if atomic.LoadInt32(&posts) != 1 {
@@ -84,7 +88,7 @@ func TestForwardSignatureVerifiesWithSDKHelper(t *testing.T) {
 
 	ev := relay.EventInspection{ID: "evt_test123", Source: "test", EventType: "test.ping"}
 	secret := "test-signing-secret-not-real-1234567890"
-	if err := forward(context.Background(), srv.URL, secret, ev); err != nil {
+	if err := testForwarder(srv.URL, secret).forward(context.Background(), ev); err != nil {
 		t.Fatalf("forward: %v", err)
 	}
 
@@ -103,7 +107,7 @@ func TestForwardReportsNon2xx(t *testing.T) {
 	defer srv.Close()
 
 	ev := relay.EventInspection{ID: "evt_x", Source: "s", EventType: "t"}
-	if err := forward(context.Background(), srv.URL, "", ev); err == nil {
+	if err := testForwarder(srv.URL, "").forward(context.Background(), ev); err == nil {
 		t.Fatal("expected error on 500, got nil")
 	}
 }
@@ -144,9 +148,9 @@ func TestListenFilter(t *testing.T) {
 
 func TestPollOnceFiltersForwardingAndOutput(t *testing.T) {
 	events := []relay.EventInspection{
+		{ID: "evt_wrong_source", Source: "excluded-app", EventType: "user.created"},
 		{ID: "evt_created", Source: "my-app", EventType: "user.created"},
 		{ID: "evt_updated", Source: "other-app", EventType: "user.updated"},
-		{ID: "evt_wrong_source", Source: "excluded-app", EventType: "user.created"},
 		{ID: "evt_wrong_type", Source: "my-app", EventType: "user.deleted"},
 	}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -166,22 +170,23 @@ func TestPollOnceFiltersForwardingAndOutput(t *testing.T) {
 	}))
 	defer receiver.Close()
 
-	output, err := os.CreateTemp(t.TempDir(), "listen-output")
-	if err != nil {
-		t.Fatal(err)
-	}
-	original := os.Stdout
-	os.Stdout = output
-	t.Cleanup(func() { os.Stdout = original; _ = output.Close() })
+	var output bytes.Buffer
+	sender := testForwarder(receiver.URL, "")
+	sender.out = &output
 	client := relay.NewClient("test-key", relay.WithBaseURL(api.URL))
-	seen := make(map[string]bool)
-	filter := newListenFilter("my-app,other-app", "user.created,user.updated")
+	poller := listenPoller{
+		client:  client,
+		filter:  newListenFilter("my-app,other-app", "user.created,user.updated"),
+		forward: sender.forward,
+	}
 	for range 2 {
-		if err := pollOnce(context.Background(), client, receiver.URL, "", seen, filter); err != nil {
+		if err := poller.pollOnce(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	os.Stdout = original
+	if poller.checkpoint != "evt_wrong_source" {
+		t.Errorf("filtered head did not advance the checkpoint: %q", poller.checkpoint)
+	}
 	var got []string
 	for len(received) > 0 {
 		got = append(got, <-received)
@@ -189,22 +194,19 @@ func TestPollOnceFiltersForwardingAndOutput(t *testing.T) {
 	if want := []string{"evt_created", "evt_updated"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("forwarded = %v; want %v (once each)", got, want)
 	}
-	content, err := os.ReadFile(output.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, id := range []string{"evt_created", "evt_updated"} {
-		if strings.Count(string(content), id) != 1 {
-			t.Errorf("expected one output line for %s: %s", id, content)
+		if strings.Count(output.String(), id) != 1 {
+			t.Errorf("expected one output line for %s: %s", id, output.String())
 		}
 	}
 	for _, id := range []string{"evt_wrong_source", "evt_wrong_type"} {
-		if strings.Contains(string(content), id) {
-			t.Errorf("filtered event was printed: %s", content)
+		if strings.Contains(output.String(), id) {
+			t.Errorf("filtered event was printed: %s", output.String())
 		}
 	}
 	// Omitting filters preserves the existing forwarding behavior.
-	if err := pollOnce(context.Background(), client, receiver.URL, "", make(map[string]bool), listenFilter{}); err != nil {
+	unfiltered := listenPoller{client: client, forward: sender.forward}
+	if err := unfiltered.pollOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if len(received) != len(events) {
@@ -232,5 +234,210 @@ func TestListenFilterFlags(t *testing.T) {
 		if !strings.Contains(out.String(), flag) {
 			t.Errorf("help missing %s: %s", flag, out.String())
 		}
+	}
+}
+
+func TestListenRetriesAcrossPages(t *testing.T) {
+	// The first poll must not replay history. During the second poll a POST
+	// fails, then fetching its next page fails. New arrivals wait for both.
+	pages := []struct {
+		cursor, next string
+		ids          string
+	}{
+		{"", "history", "a old"},
+		{"", "c+1=", "f e d"},
+		{"c+1=", "", ""},
+		{"c+1=", "older", "c b a"},
+		{"", "more", "g f e"},
+		{"", "more", "g f e"},
+	}
+	var calls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		i := int(calls.Add(1)) - 1
+		cursor := r.URL.Query().Get("cursor")
+		if i >= len(pages) || cursor != pages[i].cursor {
+			t.Errorf("unexpected list request %d, cursor %q", i, cursor)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		page := pages[i]
+		if page.ids == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		resp := relay.ListEventsResponse{HasMore: true, NextCursor: page.next}
+		for _, id := range strings.Fields(page.ids) {
+			resp.Events = append(resp.Events, relay.EventInspection{ID: id})
+		}
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer api.Close()
+
+	var posts atomic.Int32
+	expected := strings.Fields("a old f e e d c b g")
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		i := int(posts.Add(1)) - 1
+		if got := r.Header.Get("X-Relay-Event-ID"); i >= len(expected) || got != expected[i] {
+			t.Errorf("unexpected POST %d for %q", i, got)
+		}
+		if i == 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer receiver.Close()
+
+	poller := listenPoller{
+		client:  relay.NewClient("test-key", relay.WithBaseURL(api.URL)),
+		forward: testForwarder(receiver.URL, "").forward,
+	}
+	for i, step := range []struct {
+		wantErr    bool
+		checkpoint string
+		posts      int32
+	}{
+		{false, "a", 2}, {true, "a", 4}, {true, "a", 6},
+		{false, "f", 8}, {false, "g", 9}, {false, "g", 9},
+	} {
+		err := poller.pollOnce(t.Context())
+		if (err != nil) != step.wantErr || poller.checkpoint != step.checkpoint || posts.Load() != step.posts {
+			t.Fatalf("poll %d: err=%v checkpoint=%q posts=%d; want %+v", i, err, poller.checkpoint, posts.Load(), step)
+		}
+	}
+	if got := int(calls.Load()); got != len(pages) {
+		t.Fatalf("got %d list requests, want %d", got, len(pages))
+	}
+}
+
+func TestListenBurstAfterEmptyPoll(t *testing.T) {
+	const burst, pageSize = 5003, 50
+	var empty atomic.Bool
+	empty.Store(true)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var page relay.ListEventsResponse
+		if !empty.Swap(false) {
+			n := burst
+			if cursor := r.URL.Query().Get("cursor"); cursor != "" {
+				var err error
+				n, err = strconv.Atoi(cursor)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+			}
+			for n > 0 && len(page.Events) < pageSize {
+				page.Events = append(page.Events, relay.EventInspection{ID: strconv.Itoa(n)})
+				n--
+			}
+			if n > 0 {
+				page.HasMore, page.NextCursor = true, strconv.Itoa(n)
+			}
+		}
+		if err := json.NewEncoder(w).Encode(page); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer api.Close()
+
+	poller := listenPoller{client: relay.NewClient("test-key", relay.WithBaseURL(api.URL))}
+	want := burst
+	poller.forward = func(_ context.Context, ev relay.EventInspection) error {
+		if ev.ID != strconv.Itoa(want) {
+			t.Fatalf("got event %q, want %d", ev.ID, want)
+		}
+		if len(poller.pending) > pageSize {
+			t.Fatalf("retained %d pending events", len(poller.pending))
+		}
+		want--
+		return nil
+	}
+	for range 3 { // empty, burst, unchanged
+		if err := poller.pollOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if poller.pending != nil || poller.cursor != "" {
+			t.Fatal("completed poll retained a page or cursor")
+		}
+	}
+	if want != 0 {
+		t.Fatalf("missing %d events", want)
+	}
+}
+
+func TestListenInvalidDurations(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // a regression must not leave the test polling
+	setEventsAPI(t, "http://localhost", "test-key")
+	for _, arg := range []string{"--interval=0", "--interval=-1s", "--interval=25h", "--forward-timeout=0", "--forward-timeout=-1s"} {
+		t.Run(arg, func(t *testing.T) {
+			cmd := newListenCmd()
+			cmd.SetArgs([]string{"--forward-to", "http://localhost", arg})
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			flag, _, _ := strings.Cut(arg, "=")
+			if err := cmd.ExecuteContext(ctx); err == nil || !strings.Contains(err.Error(), flag) {
+				t.Fatalf("expected error naming %s, got %v", flag, err)
+			}
+		})
+	}
+}
+
+func TestListenTimeoutRetryAndShutdown(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewEncoder(w).Encode(relay.ListEventsResponse{Events: []relay.EventInspection{{ID: "evt"}}}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer api.Close()
+	setEventsAPI(t, api.URL, "test-key")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	secret := strings.Repeat("fixture", 5)
+	var attempts atomic.Int32
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := relay.VerifyWebhookSignature(secret, r.Header.Get("X-Relay-Timestamp"), r.Header.Get("X-Relay-Signature"), body, 5*time.Minute); err != nil {
+			t.Error(err)
+		}
+		switch attempts.Add(1) {
+		case 1:
+			// The timeout must still apply after the response headers arrive.
+			w.(http.Flusher).Flush()
+		case 2:
+			// A redirect to a successful GET must not count as delivery.
+			http.Redirect(w, r, api.URL, http.StatusFound)
+			return
+		default:
+			cancel()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-ctx.Done():
+		}
+	}))
+	defer receiver.Close()
+
+	cmd := newListenCmd()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"--forward-to", receiver.URL, "--secret", secret, "--interval", "5ms", "--forward-timeout", "100ms"})
+	if err := cmd.ExecuteContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stdout.String()+stderr.String(), secret) {
+		t.Fatal("signing secret printed")
+	}
+	if ctx.Err() != context.Canceled || attempts.Load() != 3 || !strings.Contains(stdout.String(), "Stopped.") {
+		t.Fatalf("expected shutdown on retry, got %d attempts and %v", attempts.Load(), ctx.Err())
+	}
+	if strings.Count(stderr.String(), "poll:") != 2 || !strings.Contains(stderr.String(), "302") {
+		t.Errorf("expected just a timeout and a redirect error, got %q", stderr.String())
 	}
 }

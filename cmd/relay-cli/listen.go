@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/security"
@@ -20,55 +21,80 @@ import (
 
 func newListenCmd() *cobra.Command {
 	var (
-		forwardTo    string
-		interval     time.Duration
-		secret       string
-		filterSource string
-		filterType   string
+		forwardTo      string
+		interval       time.Duration
+		forwardTimeout time.Duration
+		secret         string
+		filterSource   string
+		filterType     string
 	)
 	cmd := &cobra.Command{
 		Use:   "listen",
 		Short: "Forward Relay events to a local URL (like stripe listen)",
+		Long: `Immediately forward the current page of recent events, then follow new arrivals.
+Events are forwarded newest first. A failed request blocks later forwards
+until a retry succeeds. If a response is lost, the receiver may
+see the same event again. Use X-Relay-Event-ID to recognize retries.
+Progress lasts for this session only.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if forwardTo == "" {
 				return fmt.Errorf("--forward-to is required (e.g. http://localhost:3000/webhook)")
+			}
+			if interval <= 0 || interval > 24*time.Hour {
+				return fmt.Errorf("--interval must be greater than zero and at most 24h")
+			}
+			if forwardTimeout <= 0 {
+				return fmt.Errorf("--forward-timeout must be greater than zero")
 			}
 			key, err := resolveAPIKey(apiKey)
 			if err != nil {
 				return err
 			}
-			client := relay.NewClient(key, relay.WithBaseURL(apiURL))
-
-			if secret != "" {
-				fmt.Printf("Signing secret: %s\n", secret)
+			out := cmd.OutOrStdout()
+			sender := listenForwarder{
+				client: &http.Client{
+					Timeout: forwardTimeout,
+					CheckRedirect: func(*http.Request, []*http.Request) error {
+						// A GET after a redirect does not acknowledge the POST.
+						return http.ErrUseLastResponse
+					},
+				},
+				target: forwardTo,
+				secret: secret,
+				out:    out,
 			}
-			fmt.Printf("Forwarding to: %s\n", forwardTo)
-			fmt.Printf("Polling every %s\n\n", interval)
+			poller := listenPoller{
+				client:  relay.NewClient(key, relay.WithBaseURL(apiURL)),
+				filter:  newListenFilter(filterSource, filterType),
+				forward: sender.forward,
+			}
 
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			seen := map[string]bool{}
-			filter := newListenFilter(filterSource, filterType)
+			if _, err := fmt.Fprintf(out, "Forwarding to: %s\nPolling every %s\n\n", forwardTo, interval); err != nil {
+				return err
+			}
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 
 			for {
+				if err := poller.pollOnce(ctx); err != nil && ctx.Err() == nil {
+					cmd.PrintErrf("poll: %v\n", err)
+				}
 				select {
 				case <-ctx.Done():
-					fmt.Println("\nStopped.")
-					return nil
+					_, err := fmt.Fprintln(out, "\nStopped.")
+					return err
 				case <-ticker.C:
-					if err := pollOnce(ctx, client, forwardTo, secret, seen, filter); err != nil {
-						fmt.Fprintf(os.Stderr, "poll: %v\n", err)
-					}
 				}
 			}
 		},
 	}
 	cmd.Flags().StringVar(&forwardTo, "forward-to", "", "Local URL to forward events to (required)")
-	cmd.Flags().DurationVar(&interval, "interval", 2*time.Second, "Poll interval")
-	cmd.Flags().StringVar(&secret, "secret", "", "Signing secret to display and sign forwards with")
+	cmd.Flags().DurationVar(&interval, "interval", 2*time.Second, "Poll interval (positive, at most 24h)")
+	cmd.Flags().DurationVar(&forwardTimeout, "forward-timeout", 10*time.Second, "Timeout per forwarded request (positive)")
+	cmd.Flags().StringVar(&secret, "secret", "", "Secret for signing forwarded requests")
 	cmd.Flags().StringVar(&filterSource, "filter-source", "", "Comma-separated source values to forward (empty = all)")
 	cmd.Flags().StringVar(&filterType, "filter-type", "", "Comma-separated event types to forward (empty = all)")
 	return cmd
@@ -97,32 +123,92 @@ func (f listenFilter) matches(ev relay.EventInspection) bool {
 		(len(f.types) == 0 || f.types[ev.EventType])
 }
 
-func pollOnce(ctx context.Context, client *relay.Client, forwardTo, secret string, seen map[string]bool, filter listenFilter) error {
-	resp, err := client.ListEvents(ctx, relay.ListEventsParams{})
-	if err != nil {
-		return fmt.Errorf("list events: %w", err)
+// ListEvents is newest first. The first poll forwards just the current
+// page. Later polls walk back to the first ID of the last completed poll.
+// Keep at most one page (50 events by default), two IDs and one cursor,
+// regardless of how many events arrived since that poll.
+type listenPoller struct {
+	client  *relay.Client
+	filter  listenFilter
+	forward func(context.Context, relay.EventInspection) error
+
+	started    bool // the first poll may have returned no events
+	checkpoint string
+	head       string // newest ID in the poll in progress
+	cursor     string
+	pending    []relay.EventInspection
+}
+
+func (p *listenPoller) pollOnce(ctx context.Context) error {
+	for {
+		// A failed POST leaves the rest of its page here. Retry it before
+		// fetching again, even if new arrivals have pushed it off page one.
+		if len(p.pending) == 0 {
+			if err := p.loadPage(ctx); err != nil {
+				return err
+			}
+		}
+		for len(p.pending) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			ev := p.pending[0]
+			if p.filter.matches(ev) {
+				if err := p.forward(ctx, ev); err != nil {
+					return fmt.Errorf("forward %s: %w", ev.ID, err)
+				}
+			}
+			p.pending = p.pending[1:]
+		}
+		p.pending = nil
+		if p.cursor == "" {
+			p.started = true
+			p.checkpoint = p.head
+			return nil
+		}
 	}
-	for _, ev := range resp.Events {
-		if seen[ev.ID] {
-			continue
+}
+
+func (p *listenPoller) loadPage(ctx context.Context) error {
+	page, err := p.client.ListEvents(ctx, relay.ListEventsParams{Cursor: p.cursor})
+	if err != nil {
+		return err
+	}
+	more := p.started && page.HasMore
+	for i, ev := range page.Events {
+		if p.checkpoint != "" && ev.ID == p.checkpoint {
+			page.Events = page.Events[:i]
+			more = false
+			break
 		}
-		seen[ev.ID] = true
-		if !filter.matches(ev) {
-			continue
-		}
-		if err := forward(ctx, forwardTo, secret, ev); err != nil {
-			fmt.Fprintf(os.Stderr, "forward %s: %v\n", ev.ID, err)
-		}
+	}
+	if more && (page.NextCursor == "" || page.NextCursor == p.cursor) {
+		return fmt.Errorf("list events: missing or repeated next cursor")
+	}
+	if p.cursor == "" && len(page.Events) > 0 {
+		p.head = page.Events[0].ID
+	}
+	p.pending = page.Events
+	p.cursor = ""
+	if more {
+		p.cursor = page.NextCursor
 	}
 	return nil
 }
 
-func forward(ctx context.Context, target, secret string, ev relay.EventInspection) error {
+type listenForwarder struct {
+	client *http.Client
+	target string
+	secret string
+	out    io.Writer
+}
+
+func (f listenForwarder) forward(ctx context.Context, ev relay.EventInspection) error {
 	body, err := json.Marshal(ev)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.target, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -130,8 +216,8 @@ func forward(ctx context.Context, target, secret string, ev relay.EventInspectio
 	req.Header.Set("X-Relay-Event-ID", ev.ID)
 	ts := security.TimestampNow()
 	req.Header.Set(security.TimestampHeader, strconv.FormatInt(ts, 10))
-	if secret != "" {
-		signer, err := security.NewSigner(secret)
+	if f.secret != "" {
+		signer, err := security.NewSigner(f.secret)
 		if err != nil {
 			return fmt.Errorf("sign forwarded event: %w", err)
 		}
@@ -139,17 +225,19 @@ func forward(ctx context.Context, target, secret string, ev relay.EventInspectio
 	}
 
 	start := time.Now()
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := f.client.Do(req)
 	if err != nil {
-		fmt.Printf("[%s] %s  → ERROR %v\n", time.Now().Format("15:04:05"), ev.ID, err)
 		return err
 	}
 	defer func() {
-		// Best-effort cleanup; the forward outcome is determined by the response status.
+		// Best-effort cleanup; the body has already been drained or failed.
 		_ = resp.Body.Close()
 	}()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	fmt.Printf("[%s] %s  %s/%s  → %d (%s)\n",
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return fmt.Errorf("read forward response: %w", err)
+	}
+	// A status line failing to print must not retry an acknowledged POST.
+	_, _ = fmt.Fprintf(f.out, "[%s] %s  %s/%s  → %d (%s)\n",
 		time.Now().Format("15:04:05"),
 		ev.ID,
 		ev.Source, ev.EventType,
