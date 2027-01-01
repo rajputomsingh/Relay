@@ -34,10 +34,11 @@ func validTenantFilter() bson.M {
 
 // EventRecord represents the minimal event data needed by the reconciler.
 type EventRecord struct {
-	ID        bson.ObjectID `bson:"_id"`
-	TenantID  string        `bson:"tenant_id"`
-	Source    string        `bson:"source"`
-	EventType string        `bson:"event_type"`
+	Traceparent bson.RawValue `bson:"traceparent"`
+	ID          bson.ObjectID `bson:"_id"`
+	TenantID    string        `bson:"tenant_id"`
+	Source      string        `bson:"source"`
+	EventType   string        `bson:"event_type"`
 }
 
 // FindOrphanedEvents returns old events with no deliveries
@@ -72,10 +73,11 @@ func (s *Store) FindOrphanedEvents(
 			"matching_deliveries": bson.M{"$size": 0},
 		}}},
 		bson.D{{Key: "$project", Value: bson.M{
-			"_id":        1,
-			"source":     1,
-			"event_type": 1,
-			"tenant_id":  1,
+			"_id":         1,
+			"source":      1,
+			"event_type":  1,
+			"traceparent": 1,
+			"tenant_id":   1,
 		}}},
 	}
 
@@ -116,10 +118,11 @@ func (s *Store) FindIncompleteFanout(
 			},
 		}}},
 		bson.D{{Key: "$project", Value: bson.M{
-			"_id":        1,
-			"source":     1,
-			"event_type": 1,
-			"tenant_id":  1,
+			"_id":         1,
+			"source":      1,
+			"event_type":  1,
+			"traceparent": 1,
+			"tenant_id":   1,
 		}}},
 	}
 
@@ -246,8 +249,9 @@ func (s *Store) FindStaleParentStates(
 			}},
 		}}},
 		bson.D{{Key: "$project", Value: bson.M{
-			"_id":       1,
-			"tenant_id": 1,
+			"_id":         1,
+			"traceparent": 1,
+			"tenant_id":   1,
 		}}},
 	}
 

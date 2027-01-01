@@ -324,6 +324,10 @@ docker compose -f docker-compose.monitoring.yml up -d
 
 Health checks, delivery attempt history, graceful shutdown, and lease recovery are also included.
 
+### Delivery tracing
+
+[Opt-in OpenTelemetry tracing](docs/tracing.md) follows an event across MongoDB, worker attempts and retries. Replays and repairs link back to the original event. The guide includes collector setup and a concurrent benchmark.
+
 ### Service health
 
 `GET /v1/health` reports the health of the Relay service itself and needs no authentication, so load balancers, orchestrators, and uptime monitors can poll it:

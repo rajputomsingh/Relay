@@ -22,7 +22,7 @@ func getTestMongoURI() string {
 	return os.Getenv("MONGODB_TEST_URI")
 }
 
-func connectTestDB(t *testing.T, dbName string) (*mongo.Client, *mongo.Database) {
+func connectTestDB(t testing.TB, dbName string) (*mongo.Client, *mongo.Database) {
 	t.Helper()
 
 	uri := getTestMongoURI()

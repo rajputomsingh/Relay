@@ -10,6 +10,7 @@ import (
 
 	"github.com/rajputomsingh/relay/internal/lifecycle"
 	"github.com/rajputomsingh/relay/internal/tenant"
+	"github.com/rajputomsingh/relay/internal/tracing"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -146,6 +147,9 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
+	original, _ := parent["traceparent"].(string)
+	tracing.Link(ctx, original)
+
 	currentCycle := 0
 	switch v := parent["replay_count"].(type) {
 	case int32:
@@ -157,6 +161,26 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 2: requeue failed deliveries belonging to this tenant only.
+	set := bson.M{
+		"status":       "pending",
+		"attempts":     0,
+		"replay_cycle": currentCycle,
+		"updated_at":   now,
+	}
+	unset := bson.M{
+		"failed_at":       "",
+		"delivered_at":    "",
+		"last_error":      "",
+		"lease_until":     "",
+		"lease_token":     "",
+		"next_attempt_at": "",
+	}
+	if replayParent := tracing.Traceparent(ctx); replayParent != "" {
+		set["traceparent"] = replayParent
+	} else {
+		// A later worker must not join a previous replay's trace.
+		unset["traceparent"] = ""
+	}
 	result, err := h.deliveries.UpdateMany(
 		ctx,
 		bson.M{
@@ -164,22 +188,7 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 			"tenant_id": string(tid),
 			"status":    "failed",
 		},
-		bson.M{
-			"$set": bson.M{
-				"status":       "pending",
-				"attempts":     0,
-				"replay_cycle": currentCycle,
-				"updated_at":   now,
-			},
-			"$unset": bson.M{
-				"failed_at":       "",
-				"delivered_at":    "",
-				"last_error":      "",
-				"lease_until":     "",
-				"lease_token":     "",
-				"next_attempt_at": "",
-			},
-		},
+		bson.M{"$set": set, "$unset": unset},
 	)
 	if err != nil {
 		releaseClaim()
