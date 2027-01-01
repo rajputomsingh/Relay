@@ -53,25 +53,66 @@ func TestPropagation(t *testing.T) {
 }
 
 func TestSamplingSurvivesHandoff(t *testing.T) {
-	provider, err := NewProvider(t.Context(), "http://localhost:4318", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, root := Start(WithProvider(t.Context(), provider), "root")
-	parent := Traceparent(ctx)
-	End(root, false)
-	if err := provider.Shutdown(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasSuffix(parent, "-00") {
-		t.Fatal("unsampled parent missing")
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(collector.Close)
+	withRate := func(rate float64) context.Context {
+		t.Helper()
+		provider, err := NewProvider(t.Context(), collector.URL, rate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := provider.Shutdown(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+		return WithProvider(t.Context(), provider)
 	}
 
-	other := WithProvider(t.Context(), sdktrace.NewTracerProvider())
-	_, child := Start(Resume(other, parent), "next")
-	defer child.End()
-	if child.IsRecording() || child.SpanContext().TraceID() != root.SpanContext().TraceID() {
-		t.Fatal("worker resampled a dropped trace")
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const remote = "00-" + traceID + "-00f067aa0ba902b7-"
+	zero, one := withRate(0), withRate(1)
+	for _, tc := range []struct {
+		name, parent string
+		api, worker  context.Context
+		sampled      bool
+	}{
+		{"sampled parent at zero", remote + "01", zero, zero, true},
+		{"unsampled parent at one", remote + "00", one, one, false},
+		{"no parent at zero", "", zero, one, false},
+		{"invalid parent at one", "invalid", one, zero, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(tc.api, http.MethodPost, "/v1/events", nil)
+			if tc.parent != "" {
+				req.Header.Set("traceparent", tc.parent)
+			}
+			var saved string
+			var id trace.TraceID
+			Handler("/v1/events", func(_ http.ResponseWriter, r *http.Request) {
+				span := trace.SpanFromContext(r.Context())
+				id = span.SpanContext().TraceID()
+				saved = Traceparent(r.Context())
+				if span.IsRecording() != tc.sampled || span.SpanContext().IsSampled() != tc.sampled {
+					t.Errorf("server sampling = %t, want %t", span.SpanContext().IsSampled(), tc.sampled)
+				}
+			}).ServeHTTP(httptest.NewRecorder(), req)
+			if !id.IsValid() || saved == "" || (strings.HasPrefix(tc.parent, remote) && id.String() != traceID) {
+				t.Fatalf("unexpected saved traceparent %q", saved)
+			}
+
+			_, claim := Start(Resume(tc.worker, saved), "delivery.claim")
+			defer claim.End()
+			if claim.SpanContext().TraceID() != id || claim.IsRecording() != tc.sampled ||
+				claim.SpanContext().IsSampled() != tc.sampled {
+				t.Fatalf("worker changed trace or sampling decision for %q", saved)
+			}
+		})
 	}
 }
 

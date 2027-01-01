@@ -11,8 +11,20 @@ OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=development
 ```
 
 - The first three settings default to `false`, `http://localhost:4318` and `0.1`. The endpoint is an HTTP(S) base URL. Relay appends `/v1/traces` after any path prefix. Omit credentials, query strings and fragments.
-- Use a finite sampling fraction from `0` through `1` for **new traces**. A valid incoming W3C `traceparent` supplies the sampling decision. At `0` a sampled parent can still be continued. Turn tracing off to stop export entirely.
+- Set `RELAY_TRACING_SAMPLE_RATE` to a finite fraction from `0` through `1` for new traces.
 - The default service name is `relay`. Standard OpenTelemetry resource attributes apply to every span. Only put non-sensitive deployment metadata there.
+
+## Which requests are sampled?
+
+Relay uses [parent-based sampling](https://opentelemetry.io/docs/specs/otel/trace/sdk/#parentbased). With tracing enabled, the event API makes one decision and workers carry it through delivery and retries.
+
+| Incoming W3C `traceparent` | Decision |
+| --- | --- |
+| Valid, sampled | Continue recording even at rate `0`. |
+| Valid, unsampled | Continue without recording even at rate `1`. |
+| Missing or invalid | Start a new trace at the configured rate. |
+
+Callers can therefore influence export volume. The rate does not cap it. To stop exporting entirely, set `RELAY_TRACING_ENABLED=false`.
 
 ## Try it locally
 
