@@ -3,15 +3,16 @@ package handlers
 import (
 	"context"
 	"fmt"
-	"github.com/rajputomsingh/relay/internal/auth"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
@@ -20,6 +21,11 @@ import (
 func newMongoMetricsIntegration(
 	t *testing.T,
 ) (*mongo.Database, *MetricsHandler) {
+	t.Helper()
+	return newMonitoredMetricsIntegration(t, nil)
+}
+
+func newMonitoredMetricsIntegration(t *testing.T, monitor *event.CommandMonitor) (*mongo.Database, *MetricsHandler) {
 	t.Helper()
 
 	uri := strings.TrimSpace(os.Getenv("MONGODB_TEST_URI"))
@@ -32,6 +38,7 @@ func newMongoMetricsIntegration(
 
 	client, err := mongo.Connect(options.Client().
 		ApplyURI(uri).
+		SetMonitor(monitor).
 		SetAppName("relay-metrics-integration-tests").
 		SetServerSelectionTimeout(5 * time.Second))
 	if err != nil {
@@ -76,27 +83,16 @@ func newMongoMetricsIntegration(
 	return db, handler
 }
 
-func serveMetricsIntegrationRequest(
+func refreshAndScrapeMetrics(
 	t *testing.T,
 	handler *MetricsHandler,
 ) *httptest.ResponseRecorder {
 	t.Helper()
 
-	mux := http.NewServeMux()
-	handler.Register(mux)
-	protected := auth.OperatorMiddleware(
-		"metrics-integration-test-key",
-	)(mux)
-	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
-	req.Header.Set(
-		"Authorization",
-		"Bearer metrics-integration-test-key",
-	)
-
-	recorder := httptest.NewRecorder()
-	protected.ServeHTTP(recorder, req)
-
-	return recorder
+	if err := handler.refresh(t.Context(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	return performMetricsRequest(handler, http.MethodGet, "correct-key")
 }
 
 // fakeWorkerHealth satisfies workerHealth for integration tests.
@@ -118,10 +114,85 @@ func (f *fakeWorkerHealth) InFlightDeliveries() int {
 	return f.inFlight
 }
 
+func TestMetricsIntegrationShutdownDuringRefresh(t *testing.T) {
+	started := make(chan struct{})
+	var once sync.Once
+	_, h := newMonitoredMetricsIntegration(t, &event.CommandMonitor{
+		Started: func(ctx context.Context, cmd *event.CommandStartedEvent) {
+			// Stop in the real driver's first count. No artificial delay or
+			// change to the test server is needed to exercise cancellation.
+			if cmd.CommandName == "aggregate" {
+				once.Do(func() {
+					close(started)
+					<-ctx.Done()
+				})
+			}
+		},
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.Run(ctx, time.Minute)
+	}()
+	select {
+	case <-started:
+	case <-time.After(metricsTimeout):
+		t.Fatal("refresh did not reach MongoDB")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown waited for the database timeout")
+	}
+	if h.latest.Load() != nil {
+		t.Fatal("canceled refresh published a snapshot")
+	}
+}
+
+func TestMetricsIntegrationPartialRefresh(t *testing.T) {
+	db, h := newMongoMetricsIntegration(t)
+	ctx := t.Context()
+	if err := h.refresh(ctx, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	original := h.latest.Load()
+
+	// Status counts succeed, but the per-endpoint aggregation cannot
+	// decode a numeric status. Don't publish even the valid new counts.
+	rows := db.Collection("deliveries")
+	bad := bson.NewObjectID()
+	if _, err := rows.InsertMany(ctx, []any{
+		bson.M{"endpoint_id": bson.NewObjectID(), "status": "delivered"},
+		bson.M{"_id": bad, "endpoint_id": bson.NewObjectID(), "status": 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.refresh(ctx, time.Minute); err == nil || !strings.Contains(err.Error(), "decode endpoint delivery aggregate") {
+		t.Fatalf("expected error after status counts, got %v", err)
+	}
+	if h.latest.Load() != original {
+		t.Fatal("partial refresh changed the snapshot or its timestamp")
+	}
+	rec := performMetricsRequest(h, http.MethodGet, "correct-key")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `relay_deliveries{status="delivered"} 0`) {
+		t.Fatalf("last good counts missing: %d %s", rec.Code, rec.Body)
+	}
+	if _, err := rows.DeleteOne(ctx, bson.M{"_id": bad}); err != nil {
+		t.Fatal(err)
+	}
+	rec = refreshAndScrapeMetrics(t, h)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `relay_deliveries{status="delivered"} 1`) {
+		t.Fatalf("refresh after recovery: %d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestMetricsIntegrationEmptyCollections(t *testing.T) {
 	_, handler := newMongoMetricsIntegration(t)
 
-	recorder := serveMetricsIntegrationRequest(t, handler)
+	recorder := refreshAndScrapeMetrics(t, handler)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf(
@@ -220,7 +291,7 @@ func TestMetricsIntegrationAggregatesEventsAttemptsAndDurations(
 		t.Fatalf("insert metrics test attempts: %v", err)
 	}
 
-	recorder := serveMetricsIntegrationRequest(t, handler)
+	recorder := refreshAndScrapeMetrics(t, handler)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf(
@@ -319,7 +390,7 @@ func TestMetricsIntegrationDeliveryCounts(t *testing.T) {
 		t.Fatalf("insert deliveries: %v", err)
 	}
 
-	recorder := serveMetricsIntegrationRequest(t, handler)
+	recorder := refreshAndScrapeMetrics(t, handler)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf(
@@ -370,7 +441,7 @@ func TestMetricsIntegrationWorkerHealth(t *testing.T) {
 	}
 	handler.WithWorkerHealth(health)
 
-	recorder := serveMetricsIntegrationRequest(t, handler)
+	recorder := refreshAndScrapeMetrics(t, handler)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf(
 			"status = %d, want %d; body: %s",
@@ -398,7 +469,7 @@ func TestMetricsIntegrationWorkerHealth(t *testing.T) {
 func TestMetricsIntegrationWorkerHealthAbsentWithoutWorker(t *testing.T) {
 	_, handler := newMongoMetricsIntegration(t)
 
-	recorder := serveMetricsIntegrationRequest(t, handler)
+	recorder := refreshAndScrapeMetrics(t, handler)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", recorder.Code)
 	}

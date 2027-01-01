@@ -26,6 +26,7 @@ import (
 type config struct {
 	Mode                                               string
 	Scrapes                                            int `json:",omitempty"`
+	RefreshSeconds                                     int `json:",omitempty"`
 	Rate, Seconds, Ingesters, Workers, Backlog, Repeat int
 	MinPool, MaxPool                                   uint64
 }
@@ -43,6 +44,9 @@ func (c config) validate() error {
 	if c.Scrapes < 0 || c.Scrapes > 1000 || c.Scrapes*c.Seconds > 1000000 {
 		return errors.New("invalid scrapes (0..1000/s, up to 1M requests)")
 	}
+	if c.Scrapes > 0 && (c.RefreshSeconds < 1 || c.RefreshSeconds > 300) {
+		return errors.New("invalid metrics refresh interval (1..300 seconds)")
+	}
 	if c.Ingesters < 1 || c.Ingesters > 256 || c.Workers < 1 || c.Workers > 32 || c.MaxPool < 1 || c.MaxPool > 512 || c.MinPool > c.MaxPool {
 		return errors.New("invalid concurrency (1..256 ingesters, 1..32 workers, 1..512 max pool, min <= max)")
 	}
@@ -54,6 +58,7 @@ func main() {
 	flag.StringVar(&c.Mode, "mode", "all", "all, ingestion-only, delivery-only or mixed")
 	flag.IntVar(&c.Rate, "rate", 100, "scheduled events/s and nominal delivery polls/s per active path")
 	flag.IntVar(&c.Scrapes, "scrapes", 0, "additional GET /metrics requests/s (0 disables scraping)")
+	flag.IntVar(&c.RefreshSeconds, "refresh-seconds", 15, "metrics refresh interval in seconds when scraping")
 	flag.IntVar(&c.Seconds, "seconds", 5, "measurement duration in seconds")
 	flag.IntVar(&c.Ingesters, "ingesters", 16, "maximum concurrent event handlers")
 	flag.IntVar(&c.Workers, "workers", 4, "delivery worker concurrency")
@@ -67,6 +72,9 @@ func main() {
 	}
 	if err := c.validate(); err != nil {
 		log.Fatal(err)
+	}
+	if c.Scrapes == 0 {
+		c.RefreshSeconds = 0
 	}
 	if c.Backlog < 0 {
 		c.Backlog = c.Rate * c.Seconds

@@ -22,13 +22,39 @@ the page. An endpoint with no attempts in the last hour has no success rate.
 
 `GET /metrics` returns Prometheus text format (`text/plain; version=0.0.4`).
 
-Authentication uses the same `Authorization: Bearer <RELAY_API_KEY>`
-header as other operator endpoints. The response is marked
-`Cache-Control: no-store`.
+Use the operator credential in `Authorization: Bearer <RELAY_METRICS_API_KEY>`.
+Successful responses carry `Cache-Control: no-store`.
 
-The handler performs a single read-consistent snapshot per request. If
-MongoDB is unreachable, it returns `503 Service Unavailable` with a
-generic message — internal errors are not exposed to the scraper.
+### Freshness and failures
+
+Each Relay process starts a refresh immediately and repeats it every
+`RELAY_METRICS_REFRESH_SECONDS` (an integer from 1 to 300, default 15).
+The process runs one refresh at a time, even with multiple scrapers.
+A refresh must finish reading and formatting the metrics within five
+seconds or one interval, whichever is shorter. Late results are discarded.
+
+A scrape reads the last complete set of database metrics from memory and
+adds current worker health. The database queries run in sequence, so
+concurrent writes can land between them. Relay publishes all the results
+together. In healthy operation, allow one interval plus the time it takes
+the next refresh to finish before a change appears.
+
+- On startup or restart, `GET /metrics` returns 503 until the first success.
+- A failed refresh leaves the previous results and their expiry unchanged.
+  At three intervals since **publication** (45 seconds by default),
+  scrapes return 503. The error body is
+  `metrics temporarily unavailable`.
+- The next successful refresh restores 200 responses automatically.
+
+The age limit measures time since publication. The earliest read can
+precede publication by up to the refresh deadline. With the defaults,
+a successful scrape can therefore reflect a database observation up
+to 50 seconds old (45 seconds since publication plus up to 5 seconds
+of refresh time). Worker health is read at scrape time.
+
+Shorter intervals increase database work on every replica, including
+replicas without an active scraper. Changing the Prometheus scrape
+interval alone does not change how often Relay queries MongoDB.
 
 ### Delivery state
 

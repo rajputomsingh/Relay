@@ -26,11 +26,13 @@ func TestLocalURI(t *testing.T) {
 }
 
 func TestLimits(t *testing.T) {
-	good := config{Mode: "mixed", Rate: 100, Seconds: 4, Workers: 4, Ingesters: 8, MaxPool: 8, Repeat: 1, Backlog: -1}
+	good := config{Mode: "mixed", Rate: 100, Seconds: 4, Workers: 4, Ingesters: 8, MaxPool: 8, Repeat: 1, Backlog: -1, RefreshSeconds: 15}
 	if err := good.validate(); err != nil {
 		t.Fatal(err)
 	}
 	for _, change := range []func(*config){
+		func(c *config) { c.Scrapes, c.RefreshSeconds = 1, 0 },
+		func(c *config) { c.Scrapes, c.RefreshSeconds = 1, 301 },
 		func(c *config) { c.Scrapes = -1 }, func(c *config) { c.Scrapes = 1001 },
 		func(c *config) { c.Scrapes = 1000; c.Seconds = 1001 },
 		func(c *config) { c.MinPool = 9 }, func(c *config) { c.MaxPool = 0 }, func(c *config) { c.Ingesters = 0 },

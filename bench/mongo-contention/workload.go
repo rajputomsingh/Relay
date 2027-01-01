@@ -71,8 +71,10 @@ func measure(ctx context.Context, db *mongo.Database, id string, m *monitor, r *
 		Concurrency: c.Workers, PollInterval: time.Second * time.Duration(c.Workers) / time.Duration(c.Rate),
 		RequestTimeout: 10 * time.Second, LeaseDuration: 30 * time.Second, AllowPrivateWebhookURLs: true, Logger: logger,
 	})
+	var metricsHandler *handlers.MetricsHandler
 	if c.Scrapes > 0 {
-		handlers.NewMetricsHandler(events, attempts, rows).WithWorkerHealth(worker).Register(mux)
+		metricsHandler = handlers.NewMetricsHandler(events, attempts, rows).WithWorkerHealth(worker)
+		metricsHandler.Register(mux)
 	}
 	before := sample(id)
 	initial := snapshot(ctx, db)
@@ -85,7 +87,12 @@ func measure(ctx context.Context, db *mongo.Database, id string, m *monitor, r *
 	if c.Mode != "ingestion-only" {
 		wg.Go(func() { worker.Run(workerCtx) })
 	}
-	if c.Scrapes > 0 {
+	var refreshCommands atomic.Int64
+	if metricsHandler != nil {
+		wg.Go(func() {
+			refreshCtx := context.WithValue(workerCtx, metricsCommandKey{}, &refreshCommands)
+			metricsHandler.Run(refreshCtx, time.Duration(c.RefreshSeconds)*time.Second)
+		})
 		wg.Go(func() {
 			var commands atomic.Int64
 			scrapeCtx := context.WithValue(ctx, metricsCommandKey{}, &commands)
@@ -104,6 +111,9 @@ func measure(ctx context.Context, db *mongo.Database, id string, m *monitor, r *
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if r.Scrape != nil {
+		r.Scrape.RefreshCommands = refreshCommands.Load()
 	}
 	r.Server = delta(initial, snapshot(ctx, db))
 	r.Resources = usageDelta(before, sample(id))

@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/rajputomsingh/relay/internal/auth"
 )
@@ -115,6 +118,15 @@ func TestMetricsHandlerRejectsNonGETRequests(t *testing.T) {
 	}
 }
 
+func TestMetricsColdScrapeDoesNotQueryStore(t *testing.T) {
+	store := &fakeMetricsStore{}
+	h := newTestMetricsHandler(store)
+	rec := performMetricsRequest(h, http.MethodGet, "correct-key")
+	if rec.Code != http.StatusServiceUnavailable || store.called {
+		t.Fatalf("cold scrape: status %d, store called %t", rec.Code, store.called)
+	}
+}
+
 func TestMetricsHandlerWritesPrometheusMetrics(t *testing.T) {
 	store := &fakeMetricsStore{
 		snapshot: metricsSnapshot{
@@ -140,6 +152,10 @@ func TestMetricsHandlerWritesPrometheusMetrics(t *testing.T) {
 	}
 
 	handler := newTestMetricsHandler(store)
+	if err := handler.refresh(t.Context(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	store.called = false
 	recorder := performMetricsRequest(
 		handler,
 		http.MethodGet,
@@ -194,8 +210,8 @@ func TestMetricsHandlerWritesPrometheusMetrics(t *testing.T) {
 		}
 	}
 
-	if !store.called {
-		t.Fatal("store was not called for an authorized request")
+	if store.called {
+		t.Fatal("scrape queried the store after refresh")
 	}
 }
 
@@ -205,6 +221,9 @@ func TestMetricsHandlerReturnsUnavailableOnStoreError(t *testing.T) {
 	}
 
 	handler := newTestMetricsHandler(store)
+	if err := handler.refresh(t.Context(), time.Minute); !errors.Is(err, store.err) {
+		t.Fatalf("unexpected refresh error: %v", err)
+	}
 	recorder := performMetricsRequest(
 		handler,
 		http.MethodGet,
@@ -232,6 +251,189 @@ func TestMetricsHandlerReturnsUnavailableOnStoreError(t *testing.T) {
 	) {
 		t.Error("response leaked internal database error details")
 	}
+}
+
+type recoveringMetricsStore struct {
+	calls int
+}
+
+func (s *recoveringMetricsStore) Snapshot(context.Context) (metricsSnapshot, error) {
+	s.calls++
+	switch s.calls {
+	case 1:
+		return metricsSnapshot{AttemptsTotal: 7}, nil
+	case 2, 3, 4:
+		return metricsSnapshot{AttemptsTotal: 8}, errors.New("incomplete refresh")
+	default:
+		return metricsSnapshot{AttemptsTotal: 8}, nil
+	}
+}
+
+func TestMetricsServeLastGoodUntilExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 10 * time.Second
+		store := &recoveringMetricsStore{}
+		health := &fakeWorkerHealth{inFlight: 1}
+		h := newTestMetricsHandler(store).WithWorkerHealth(health)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go h.Run(ctx, interval)
+		synctest.Wait()
+
+		check := func(attempts, inFlight string) {
+			t.Helper()
+			rec := performMetricsRequest(h, http.MethodGet, "correct-key")
+			body := rec.Body.String()
+			if rec.Code != http.StatusOK ||
+				!strings.Contains(body, "relay_delivery_attempts "+attempts+"\n") ||
+				!strings.Contains(body, "relay_worker_in_flight_deliveries "+inFlight+"\n") {
+				t.Fatalf("unexpected metrics (%d): %s", rec.Code, body)
+			}
+		}
+		check("7", "1")
+		health.inFlight = 2
+		time.Sleep(3*interval - time.Nanosecond)
+		synctest.Wait()
+		check("7", "2")
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		rec := performMetricsRequest(h, http.MethodGet, "correct-key")
+		if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != "metrics temporarily unavailable\n" {
+			t.Fatalf("expired snapshot: %d %s", rec.Code, rec.Body)
+		}
+		time.Sleep(interval)
+		synctest.Wait()
+		check("8", "2")
+
+		cancel()
+		synctest.Wait()
+		restarted := newTestMetricsHandler(store)
+		if got := performMetricsRequest(restarted, http.MethodGet, "correct-key"); got.Code != http.StatusServiceUnavailable {
+			t.Fatalf("new handler inherited a snapshot: %d", got.Code)
+		}
+		ctx, cancel = context.WithCancel(t.Context())
+		defer cancel()
+		go restarted.Run(ctx, interval)
+		synctest.Wait()
+		got := performMetricsRequest(restarted, http.MethodGet, "correct-key")
+		if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), "relay_delivery_attempts 8\n") {
+			t.Fatalf("snapshot not rebuilt: %d %s", got.Code, got.Body)
+		}
+	})
+}
+
+type slowMetricsStore struct {
+	calls atomic.Int32
+}
+
+func (s *slowMetricsStore) Snapshot(ctx context.Context) (metricsSnapshot, error) {
+	if s.calls.Add(1) == 1 {
+		time.Sleep(time.Second)
+		return metricsSnapshot{AttemptsTotal: 1}, nil
+	}
+	// Simulate a driver returning data even after a cancellation or timeout.
+	<-ctx.Done()
+	return metricsSnapshot{AttemptsTotal: 2}, nil
+}
+
+func TestMetricsSlowRefreshAndShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &slowMetricsStore{}
+		h := newTestMetricsHandler(store)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const interval = 10 * time.Second
+		start := time.Now()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.Run(ctx, interval)
+		}()
+		synctest.Wait()
+		time.Sleep(interval)
+		synctest.Wait()
+		if got := store.calls.Load(); got != 2 {
+			t.Fatalf("refreshes = %d, want 2", got)
+		}
+		for range 10 {
+			got := performMetricsRequest(h, http.MethodGet, "correct-key")
+			if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), "relay_delivery_attempts 1\n") {
+				t.Fatalf("scrape during refresh: %d %s", got.Code, got.Body)
+			}
+		}
+		if time.Since(start) != interval || store.calls.Load() != 2 {
+			t.Fatal("scrapes waited for or triggered a database read")
+		}
+		time.Sleep(2 * interval)
+		synctest.Wait()
+		// The first read took one second. At 30s its publication is
+		// only 29s old. Failed reads must not move this boundary.
+		if got := performMetricsRequest(h, http.MethodGet, "correct-key"); got.Code != http.StatusOK {
+			t.Fatalf("snapshot expired before three intervals since publication: %d", got.Code)
+		}
+		time.Sleep(time.Second)
+		if got := performMetricsRequest(h, http.MethodGet, "correct-key"); got.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expired snapshot returned %d", got.Code)
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("shutdown did not interrupt the refresh")
+		}
+		if got := performMetricsRequest(h, http.MethodGet, "correct-key"); got.Code != http.StatusServiceUnavailable {
+			t.Fatal("shutdown published canceled data")
+		}
+	})
+}
+
+type heldScrape struct {
+	*httptest.ResponseRecorder
+	resume <-chan struct{}
+}
+
+func (w heldScrape) Write(p []byte) (int, error) {
+	<-w.resume
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestMetricsScrapesDuringPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &fakeMetricsStore{snapshot: metricsSnapshot{AttemptsTotal: 1}}
+		h := newTestMetricsHandler(store)
+		publish := func() string {
+			t.Helper()
+			if err := h.refresh(t.Context(), time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			return performMetricsRequest(h, http.MethodGet, "correct-key").Body.String()
+		}
+		first := publish()
+
+		// Hold the actual response bytes across publication. A slow client
+		// must neither block a refresh nor see its buffer overwritten.
+		resume := make(chan struct{})
+		var held [4]*httptest.ResponseRecorder
+		for i := range held {
+			held[i] = httptest.NewRecorder()
+			go h.serve(heldScrape{held[i], resume}, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		}
+		synctest.Wait()
+		store.snapshot.AttemptsTotal++
+		second := publish()
+		close(resume)
+		synctest.Wait()
+		if first == second || !strings.Contains(second, "relay_delivery_attempts 2\n") {
+			t.Fatal("new scrape missed publication")
+		}
+		for _, rec := range held {
+			if rec.Code != http.StatusOK || rec.Body.String() != first {
+				t.Fatal("slow scrape received a mixed snapshot")
+			}
+		}
+	})
 }
 
 func TestWriteMetricsHandlesEmptySnapshot(t *testing.T) {

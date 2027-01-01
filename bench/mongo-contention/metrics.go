@@ -28,7 +28,8 @@ func quantiles(samples []time.Duration) *percentiles {
 
 type scrapeMetrics struct {
 	*metrics
-	Commands int64
+	Commands        int64
+	RefreshCommands int64
 }
 
 type metrics struct {

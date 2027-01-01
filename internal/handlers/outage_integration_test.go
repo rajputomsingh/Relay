@@ -236,6 +236,13 @@ func TestHandlerRecoversFromMongoOutage(t *testing.T) {
 
 	waitForMongoPing(t, client, 10*time.Second)
 
+	metrics := NewMetricsHandler(collection, db.Collection("delivery_attempts"), db.Collection("deliveries"))
+	first := refreshAndScrapeMetrics(t, metrics)
+	if first.Code != http.StatusOK {
+		t.Fatalf("initial metrics status = %d", first.Code)
+	}
+	published := metrics.latest.Load()
+
 	healthy := serve()
 	if healthy.Code != http.StatusOK {
 		t.Fatalf(
@@ -254,6 +261,15 @@ func TestHandlerRecoversFromMongoOutage(t *testing.T) {
 	defer dockerStart(t, container)
 
 	waitForMongoUnreachable(t, client, 15*time.Second)
+
+	if err := metrics.refresh(t.Context(), time.Minute); err == nil {
+		t.Fatal("metrics refresh succeeded during MongoDB outage")
+	}
+	cached := performMetricsRequest(metrics, http.MethodGet, "correct-key")
+	if cached.Code != http.StatusOK || cached.Body.String() != first.Body.String() ||
+		metrics.latest.Load() != published {
+		t.Fatal("failed refresh did not preserve the last successful metrics publication")
+	}
 
 	outage := serve()
 	if outage.Code != http.StatusServiceUnavailable {
@@ -297,6 +313,11 @@ func TestHandlerRecoversFromMongoOutage(t *testing.T) {
 
 	dockerStart(t, container)
 	waitForMongoPing(t, client, 30*time.Second)
+
+	rebuilt := refreshAndScrapeMetrics(t, metrics)
+	if rebuilt.Code != http.StatusOK || metrics.latest.Load() == published {
+		t.Fatal("metrics did not rebuild after MongoDB recovered")
+	}
 
 	// Give the handler's connection pool a moment to re-establish.
 	// The driver reconnects lazily on the next request.
