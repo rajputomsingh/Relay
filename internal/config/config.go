@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -24,6 +25,9 @@ type Config struct {
 	WorkerPollSeconds    int
 	WorkerConcurrency    int
 	WebhookSigningSecret string
+	TracingEnabled       bool
+	OTLPEndpoint         string
+	TracingSampleRate    float64
 
 	// AllowPrivateWebhookURLs permits RFC 1918, loopback, link-local, and
 	// internal endpoint destinations across bootstrap validation, endpoint
@@ -131,6 +135,21 @@ func loadWithResolver(resolver security.Resolver) (Config, error) {
 		)
 	}
 	cfg.ClusterRateLimit = clusterRateLimit
+
+	cfg.TracingEnabled, err = strconv.ParseBool(getEnv("RELAY_TRACING_ENABLED", "false"))
+	if err != nil {
+		return Config{}, errors.New("RELAY_TRACING_ENABLED must be true or false")
+	}
+	cfg.OTLPEndpoint = getEnv("RELAY_OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
+	collector, err := url.Parse(cfg.OTLPEndpoint)
+	if err != nil || collector.Hostname() == "" || (collector.Scheme != "http" && collector.Scheme != "https") ||
+		collector.User != nil || strings.ContainsAny(cfg.OTLPEndpoint, "?#") {
+		return Config{}, errors.New("RELAY_OTEL_EXPORTER_OTLP_ENDPOINT must be an HTTP(S) base URL without credentials, query or fragment")
+	}
+	cfg.TracingSampleRate, err = strconv.ParseFloat(getEnv("RELAY_TRACING_SAMPLE_RATE", "0.1"), 64)
+	if err != nil || math.IsNaN(cfg.TracingSampleRate) || cfg.TracingSampleRate < 0 || cfg.TracingSampleRate > 1 {
+		return Config{}, errors.New("RELAY_TRACING_SAMPLE_RATE must be between 0 and 1")
+	}
 
 	// Destination URL validation.
 	if cfg.WebhookURL != "" {

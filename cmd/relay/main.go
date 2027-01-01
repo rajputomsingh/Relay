@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,6 +21,7 @@ import (
 	"github.com/rajputomsingh/relay/internal/lifecycle"
 	"github.com/rajputomsingh/relay/internal/reconciler"
 	"github.com/rajputomsingh/relay/internal/tenant"
+	"github.com/rajputomsingh/relay/internal/tracing"
 
 	_ "github.com/rajputomsingh/relay/docs"
 	httpSwagger "github.com/swaggo/http-swagger"
@@ -116,6 +118,26 @@ func main() {
 	}
 
 	indexCancel()
+
+	// Let Server.Shutdown drain in-flight requests independently of the
+	// signal context used to stop workers and reconciliation.
+	requestCtx := context.Background()
+	if cfg.TracingEnabled {
+		provider, err := tracing.NewProvider(ctx, cfg.OTLPEndpoint, cfg.TracingSampleRate)
+		if err != nil {
+			slog.Warn("could not initialize tracing, continuing without it")
+		} else {
+			requestCtx = tracing.WithProvider(requestCtx, provider)
+			ctx = tracing.WithProvider(ctx, provider)
+			defer func() {
+				flushCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+				defer stop()
+				if err := provider.Shutdown(flushCtx); err != nil {
+					slog.Warn("could not flush traces during shutdown")
+				}
+			}()
+		}
+	}
 
 	eventsCollection := db.Collection("events")
 	endpointsCollection := db.Collection("endpoints")
@@ -233,6 +255,7 @@ func main() {
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           rootHandler,
+		BaseContext:       func(net.Listener) context.Context { return requestCtx },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,

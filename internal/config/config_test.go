@@ -19,6 +19,10 @@ func setValidEnvironment(t *testing.T) {
 	t.Helper()
 
 	values := map[string]string{
+		"RELAY_TRACING_ENABLED":             "",
+		"RELAY_TRACING_SAMPLE_RATE":         "",
+		"RELAY_OTEL_EXPORTER_OTLP_ENDPOINT": "",
+
 		"APP_ENV":                      "development",
 		"PORT":                         "8080",
 		"MONGODB_URI":                  "mongodb://localhost:27017",
@@ -34,6 +38,53 @@ func setValidEnvironment(t *testing.T) {
 
 	for key, value := range values {
 		t.Setenv(key, value)
+	}
+}
+
+func TestTracingConfig(t *testing.T) {
+	setValidEnvironment(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TracingEnabled || cfg.OTLPEndpoint != "http://localhost:4318" || cfg.TracingSampleRate != 0.1 {
+		t.Fatal("unexpected tracing defaults")
+	}
+
+	t.Setenv("RELAY_TRACING_ENABLED", "true")
+	t.Setenv("RELAY_OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector:4318/prefix")
+	for value, want := range map[string]float64{"0": 0, "0.25": 0.25, "1": 1} {
+		t.Setenv("RELAY_TRACING_SAMPLE_RATE", value)
+		cfg, err = Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.TracingEnabled || cfg.OTLPEndpoint != "https://collector:4318/prefix" || cfg.TracingSampleRate != want {
+			t.Fatalf("tracing configuration was not applied at rate %s", value)
+		}
+	}
+}
+
+func TestInvalidTracingConfig(t *testing.T) {
+	for key, values := range map[string][]string{
+		"RELAY_TRACING_ENABLED":     {"maybe"},
+		"RELAY_TRACING_SAMPLE_RATE": {"-0.01", "1.01", "NaN", "+Inf", "many"},
+		"RELAY_OTEL_EXPORTER_OTLP_ENDPOINT": {
+			"ftp://collector", "collector:4318", "http://:4318", "http://name:private@collector",
+			"https://collector?token=private", "https://collector#private",
+		},
+	} {
+		for _, value := range values {
+			t.Run(key+"/"+value, func(t *testing.T) {
+				setValidEnvironment(t)
+				t.Setenv("RELAY_TRACING_ENABLED", "true")
+				t.Setenv(key, value)
+				_, err := Load()
+				if err == nil || !strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "private") {
+					t.Fatalf("want an error naming only the setting, got %v", err)
+				}
+			})
+		}
 	}
 }
 
