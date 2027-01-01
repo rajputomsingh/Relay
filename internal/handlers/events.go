@@ -13,6 +13,7 @@ import (
 
 	"github.com/rajputomsingh/relay/internal/lifecycle"
 	"github.com/rajputomsingh/relay/internal/tenant"
+	"github.com/rajputomsingh/relay/internal/tracing"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
@@ -60,8 +61,8 @@ func NewEventsHandler(
 }
 
 func (h *EventsHandler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("/v1/events", h.create)
-	mux.HandleFunc("/v1/events/", h.replay)
+	mux.HandleFunc("/v1/events", tracing.Handler("/v1/events", h.create))
+	mux.HandleFunc("/v1/events/", tracing.Handler("/v1/events/{id}/replay", h.replay))
 }
 
 // create godoc
@@ -183,7 +184,13 @@ func (h *EventsHandler) create(w http.ResponseWriter, r *http.Request) {
 		"delivery_attempts": 0,
 	}
 
-	result, err := h.collection.InsertOne(ctx, doc)
+	if parent := tracing.Traceparent(ctx); parent != "" {
+		doc["traceparent"] = parent
+	}
+
+	persistCtx, span := tracing.Start(ctx, "event.persist")
+	result, err := h.collection.InsertOne(persistCtx, doc)
+	tracing.End(span, err != nil && !mongo.IsDuplicateKeyError(err))
 	if err != nil {
 		if mongo.IsDuplicateKeyError(err) {
 			id, same, lookupErr := h.matchExistingEvent(ctx, tid, key, req)

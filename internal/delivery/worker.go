@@ -22,9 +22,12 @@ import (
 	"github.com/rajputomsingh/relay/internal/lifecycle"
 	"github.com/rajputomsingh/relay/internal/security"
 	"github.com/rajputomsingh/relay/internal/tenant"
+	"github.com/rajputomsingh/relay/internal/tracing"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -78,6 +81,7 @@ type Worker struct {
 }
 
 type claimResult struct {
+	parent   trace.SpanContext
 	Delivery Delivery
 	Event    eventRecord
 	Endpoint endpoints.Endpoint
@@ -303,7 +307,7 @@ func (w *Worker) aggregate(ctx context.Context, tid tenant.TenantID, eventID bso
 	}
 }
 
-func (w *Worker) claim(ctx context.Context) (claimResult, error) {
+func (w *Worker) claim(ctx context.Context) (_ claimResult, err error) {
 	if err := w.failExhaustedLeases(ctx); err != nil {
 		return claimResult{}, err
 	}
@@ -342,8 +346,12 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 		},
 	}
 
-	var delivery Delivery
-	err := w.deliveries.FindOneAndUpdate(
+	// Ignore a missing or malformed trace field without losing the lease.
+	var row struct {
+		Delivery    `bson:",inline"`
+		Traceparent bson.RawValue `bson:"traceparent"`
+	}
+	err = w.deliveries.FindOneAndUpdate(
 		ctx,
 		filter,
 		update,
@@ -353,10 +361,17 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 				{Key: "created_at", Value: 1},
 			}).
 			SetReturnDocument(options.After),
-	).Decode(&delivery)
+	).Decode(&row)
 	if err != nil {
 		return claimResult{}, err
 	}
+	delivery := row.Delivery
+
+	// The parent is only known once the atomic claim returns. Include
+	// claim latency without producing a span for each empty poll.
+	parent, _ := row.Traceparent.StringValueOK()
+	ctx, span := tracing.Start(tracing.Resume(ctx, parent), "delivery.claim", trace.WithTimestamp(now))
+	defer func() { tracing.End(span, err != nil) }()
 
 	var event eventRecord
 	if err := delivery.ValidateTenant(); err != nil {
@@ -417,7 +432,7 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 		return claimResult{}, mongo.ErrNoDocuments
 	}
 
-	return claimResult{Delivery: delivery, Event: event, Endpoint: ep}, nil
+	return claimResult{Delivery: delivery, Event: event, Endpoint: ep, parent: span.SpanContext()}, nil
 }
 
 func (w *Worker) validateEndpointURL(ctx context.Context, rawURL string) error {
@@ -515,7 +530,7 @@ func (w *Worker) failExhaustedLeases(ctx context.Context) error {
 	return nil
 }
 
-func (w *Worker) processOne(ctx context.Context) error {
+func (w *Worker) processOne(ctx context.Context) (err error) {
 	var (
 		claim       claimResult
 		rateLimited bool
@@ -559,6 +574,11 @@ func (w *Worker) processOne(ctx context.Context) error {
 	delivery := claim.Delivery
 	event := claim.Event
 	endpoint := claim.Endpoint
+
+	if claim.parent.IsValid() {
+		ctx = trace.ContextWithSpanContext(ctx, claim.parent)
+	}
+	ctx, span := tracing.Start(ctx, "delivery.attempt", trace.WithSpanKind(trace.SpanKindConsumer))
 
 	w.inFlight.Add(1)
 	defer w.inFlight.Add(-1)
@@ -606,6 +626,11 @@ func (w *Worker) processOne(ctx context.Context) error {
 				"endpoint_id", endpoint.ID.Hex(),
 				"error_type", fmt.Sprintf("%T", saveErr))
 		}
+		if span.IsRecording() {
+			span.SetAttributes(attribute.Int("delivery.attempt", attempt.AttemptNumber),
+				attribute.Int("delivery.replay_cycle", attempt.ReplayCycle), attribute.String("delivery.outcome", outcome))
+		}
+		tracing.End(span, err != nil || attemptErr != nil || saveErr != nil)
 
 		attrs := []any{
 			"delivery_id", delivery.ID.Hex(),
@@ -669,10 +694,17 @@ func (w *Worker) processOne(ctx context.Context) error {
 		req.Header.Set(security.SignatureHeader, signature)
 	}
 
+	// Trace the call locally, without injecting trace headers into the
+	// tenant's webhook or recording its URL, payload, or response body.
+	_, call := tracing.Start(requestCtx, "POST webhook", trace.WithSpanKind(trace.SpanKindClient))
 	start := time.Now()
 	resp, err := w.client.Do(req)
 	duration := time.Since(start).Seconds()
 	deliveryDuration.WithLabelValues(delivery.EndpointID.Hex()).Observe(duration)
+	if resp != nil && call.IsRecording() {
+		call.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
+	}
+	tracing.End(call, err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300)
 
 	if err != nil {
 		deliveryAttempts.WithLabelValues(delivery.EndpointID.Hex(), "error").Inc()
@@ -791,6 +823,9 @@ func (w *Worker) recordFailure(ctx context.Context, delivery Delivery, message s
 			delay = requestedDelay
 		}
 		set["next_attempt_at"] = now.Add(delay)
+		if parent := tracing.Traceparent(ctx); parent != "" {
+			set["traceparent"] = parent
+		}
 	}
 
 	// The delivery state update must succeed even when the worker context
@@ -816,6 +851,8 @@ func (w *Worker) recordFailure(ctx context.Context, delivery Delivery, message s
 
 	if terminal {
 		w.aggregate(ctx, tenant.TenantID(delivery.TenantID), delivery.EventID)
+	} else if tracing.Enabled(ctx) {
+		trace.SpanFromContext(ctx).AddEvent("retry.scheduled")
 	}
 	return nil
 }

@@ -9,7 +9,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/rajputomsingh/relay/internal/lifecycle"
 	"github.com/rajputomsingh/relay/internal/tenant"
+	"github.com/rajputomsingh/relay/internal/tracing"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -117,7 +120,12 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 	}()
 
 	// 1. Heal expired delivery leases.
-	resetCount, err := r.store.ResetExpiredLeases(ctx, time.Now().UTC())
+	resetCtx, reset := tracing.Start(ctx, "reconcile.leases")
+	resetCount, err := r.store.ResetExpiredLeases(resetCtx, time.Now().UTC())
+	if reset.IsRecording() {
+		reset.SetAttributes(attribute.Int64("delivery.leases_reset", resetCount))
+	}
+	tracing.End(reset, err != nil)
 	if err != nil {
 		r.logger.Error("failed to reset expired delivery leases", "error", err)
 	} else if resetCount > 0 {
@@ -133,7 +141,7 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 	} else if len(incompleteFanouts) > 0 {
 		r.logger.Info("found incomplete fanout events, re-triggering fan-out", "count", len(incompleteFanouts))
 		for _, evt := range incompleteFanouts {
-			if err := r.fanouter.FanOutEvent(ctx, tenant.TenantID(evt.TenantID), evt.ID, evt.Source, evt.EventType); err != nil {
+			if err := r.recoverFanout(ctx, evt, "reconcile.incomplete"); err != nil {
 				r.logger.Error("failed to re-fan-out incomplete event", "event_id", evt.ID.Hex(), "error", err)
 			} else {
 				fanoutRecovered.Inc()
@@ -149,7 +157,7 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 	} else if len(orphanedEvents) > 0 {
 		r.logger.Info("found orphaned events, triggering fan-out", "count", len(orphanedEvents))
 		for _, evt := range orphanedEvents {
-			if err := r.fanouter.FanOutEvent(ctx, tenant.TenantID(evt.TenantID), evt.ID, evt.Source, evt.EventType); err != nil {
+			if err := r.recoverFanout(ctx, evt, "reconcile.orphan"); err != nil {
 				r.logger.Error("failed to fan-out orphaned event", "event_id", evt.ID.Hex(), "error", err)
 			} else {
 				eventsHealed.Inc()
@@ -171,6 +179,20 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 	r.logger.Debug("reconcile pass complete", "duration_ms", time.Since(start).Milliseconds())
 }
 
+func (r *Reconciler) recoverFanout(ctx context.Context, evt EventRecord, name string) error {
+	ctx, span := recoverySpan(ctx, evt, name)
+	err := r.fanouter.FanOutEvent(ctx, tenant.TenantID(evt.TenantID), evt.ID, evt.Source, evt.EventType)
+	tracing.End(span, err != nil)
+	return err
+}
+
+func recoverySpan(ctx context.Context, evt EventRecord, name string) (context.Context, trace.Span) {
+	ctx, span := tracing.Start(ctx, name, trace.WithNewRoot())
+	parent, _ := evt.Traceparent.StringValueOK()
+	tracing.Link(ctx, parent)
+	return ctx, span
+}
+
 // repairStaleParents finds events whose delivery_status is inconsistent with
 // their child deliveries and re-runs the aggregator.
 func (r *Reconciler) repairStaleParents(
@@ -189,7 +211,10 @@ func (r *Reconciler) repairStaleParents(
 				"event_id", evt.ID.Hex())
 			continue
 		}
-		if err := r.aggregator.AggregateEvent(ctx, tenant.TenantID(evt.TenantID), evt.ID); err != nil {
+		repairCtx, span := recoverySpan(ctx, evt, "reconcile.parent")
+		err := r.aggregator.AggregateEvent(repairCtx, tenant.TenantID(evt.TenantID), evt.ID)
+		tracing.End(span, err != nil)
+		if err != nil {
 			r.logger.Error("aggregation failed during stale-parent repair",
 				"event_id", evt.ID.Hex(), "error_type", err)
 			continue

@@ -10,6 +10,7 @@ import (
 	"github.com/rajputomsingh/relay/internal/endpoints"
 	"github.com/rajputomsingh/relay/internal/lifecycle"
 	"github.com/rajputomsingh/relay/internal/tenant"
+	"github.com/rajputomsingh/relay/internal/tracing"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -62,7 +63,10 @@ func (f *Fanout) CreateDeliveries(
 	eventID bson.ObjectID,
 	source string,
 	eventType string,
-) error {
+) (err error) {
+	ctx, span := tracing.Start(ctx, "event.fanout")
+	defer func() { tracing.End(span, err != nil) }()
+
 	if tid == "" {
 		return errors.New("fanout: tenant ID is required")
 	}
@@ -71,7 +75,7 @@ func (f *Fanout) CreateDeliveries(
 
 	// Verify event ownership before creating any delivery records.
 	var event bson.M
-	err := f.events.FindOne(
+	err = f.events.FindOne(
 		ctx,
 		bson.M{
 			"_id":       eventID,
@@ -122,6 +126,7 @@ func (f *Fanout) CreateDeliveries(
 	matched := 0
 	created := 0
 	upsertFailed := 0
+	parent := tracing.Traceparent(ctx)
 
 	for cursor.Next(ctx) {
 		var ep endpoints.Endpoint
@@ -153,16 +158,18 @@ func (f *Fanout) CreateDeliveries(
 			"endpoint_id": ep.ID,
 		}
 
-		update := bson.M{
-			"$setOnInsert": bson.M{
-				"tenant_id":    tenantID,
-				"status":       delivery.Status,
-				"attempts":     delivery.Attempts,
-				"max_attempts": delivery.MaxAttempts,
-				"created_at":   delivery.CreatedAt,
-				"updated_at":   delivery.UpdatedAt,
-			},
+		insert := bson.M{
+			"tenant_id":    tenantID,
+			"status":       delivery.Status,
+			"attempts":     delivery.Attempts,
+			"max_attempts": delivery.MaxAttempts,
+			"created_at":   delivery.CreatedAt,
+			"updated_at":   delivery.UpdatedAt,
 		}
+		if parent != "" {
+			insert["traceparent"] = parent
+		}
+		update := bson.M{"$setOnInsert": insert}
 
 		result, err := f.deliveries.UpdateOne(
 			ctx,
