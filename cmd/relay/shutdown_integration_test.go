@@ -703,6 +703,16 @@ func TestSIGTERMRecoveryBySecondProcess(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+
+	// recordSuccess sets StatusDelivered before processOne's
+	// deferred attempt write. A clean shutdown waits for that write.
+	if err := child2.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForChildExit(t, child2, &logs2, 30*time.Second, "child 2 after SIGTERM"); err != nil {
+		t.Fatalf("child 2 did not exit cleanly: %v\n%s", err, &logs2)
+	}
+
 	// After recovery, delivery_attempts must have 2 rows: one from the
 	// interrupted child 1 attempt, one from child 2's successful attempt.
 	// (The delivery-level Attempts counter tracks only attempts that went
@@ -724,13 +734,5 @@ func TestSIGTERMRecoveryBySecondProcess(t *testing.T) {
 	// the test's state assertions would pass for the wrong reason.
 	if hits := receiverBHits.Load(); hits != 1 {
 		t.Errorf("receiverB hits = %d; want 1 (child 2 must perform a new delivery attempt)", hits)
-	}
-
-	// Clean shutdown of child 2.
-	if err := child2.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	if err := waitForChildExit(t, child2, &logs2, 30*time.Second, "child 2 after SIGTERM"); err != nil {
-		t.Fatalf("child 2 did not exit cleanly: %v\n%s", err, &logs2)
 	}
 }
