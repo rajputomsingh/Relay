@@ -183,7 +183,7 @@ Remove the temporary directory printed by `pwd`. It contains the saved key and l
 
 Run `relay-cli` or `relay-cli --help` for the command list. Use `relay-cli help events send` or `relay-cli events send --help` for a single command. `-h` is short for `--help`. `-v` or `--version` prints the build version.
 
-The root guide adapts to terminal height. Small or basic terminals, redirected output and subcommand help keep the standard text layout. Set `NO_COLOR=1` to turn off bold headings, or pipe `relay-cli --help` to `cat` for plain help without the wordmark.
+The root guide adapts to terminal height. Small or basic terminals, redirected output and subcommand help keep the standard text layout. Set `NO_COLOR=1` to turn off the dim wordmark and bold headings, or pipe `relay-cli --help` to `cat` for plain help without the wordmark.
 
 ### Authentication
 

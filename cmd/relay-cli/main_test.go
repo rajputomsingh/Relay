@@ -57,11 +57,23 @@ func TestStartupGuide(t *testing.T) {
 					t.Errorf("line wraps or has trailing spaces: %q", line)
 				}
 			}
-			style.bold = true
+			style.ansi = true
 			styled := startupGuide(root, style)
-			strip := strings.NewReplacer("\x1b[1m", "", "\x1b[0m", "")
+			strip := strings.NewReplacer("\x1b[1m", "", "\x1b[2m", "", "\x1b[0m", "")
 			if strings.Count(styled, "\x1b[1m") != 4 || strip.Replace(styled) != guide {
-				t.Error("only bold and reset may change the guide")
+				t.Error("styling must preserve all text and use only neutral intensities")
+			}
+			for i, line := range strings.Split(styled, "\n") {
+				wordmark := style.blocks && i < 3
+				if strings.Contains(line, "\x1b[2m") != wordmark {
+					t.Errorf("only the wordmark should be dim: %q", line)
+				}
+				if wordmark {
+					mark, _, ok := strings.Cut(line, "\x1b[0m")
+					if !ok || utf8.RuneCountInString(strip.Replace(mark)) > 2+wordmarkWidth {
+						t.Errorf("dim intensity extends past the wordmark: %q", line)
+					}
+				}
 			}
 		})
 	}

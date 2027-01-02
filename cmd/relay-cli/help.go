@@ -33,8 +33,8 @@ func terminalHelp(root *cobra.Command) func(*cobra.Command, []string) {
 			plain(cmd, args)
 			return
 		}
-		bold := os.Getenv("NO_COLOR") == "" && (os.Getenv("TERM") != "" || os.Getenv("WT_SESSION") != "")
-		style := guideStyle{blocks: supportsBlocks(), tall: height >= 31, bold: bold}
+		ansi := os.Getenv("NO_COLOR") == "" && (os.Getenv("TERM") != "" || os.Getenv("WT_SESSION") != "")
+		style := guideStyle{blocks: supportsBlocks(), tall: height >= 31, ansi: ansi}
 		if _, err := io.WriteString(out, startupGuide(root, style)); err != nil {
 			cmd.PrintErrln(err)
 		}
@@ -54,7 +54,7 @@ func supportsBlocks() bool {
 }
 
 type guideStyle struct {
-	blocks, tall, bold bool
+	blocks, tall, ansi bool
 }
 
 func (s guideStyle) writeBanner(b *strings.Builder, title string) {
@@ -64,6 +64,11 @@ func (s guideStyle) writeBanner(b *strings.Builder, title string) {
 		return
 	}
 
+	// Let the terminal pick the shades. Fixed greys can disappear on a light theme.
+	dim, reset := "", ""
+	if s.ansi {
+		dim, reset = "\x1b[2m", "\x1b[0m"
+	}
 	wordmark := [...]string{
 		"█▀▀▀▄ █▀▀▀▀ █     ▄▀▀▀▄ ▀▄ ▄▀",
 		"█▀▀█  █▀▀▀  █     █▀▀▀█   █",
@@ -73,13 +78,13 @@ func (s guideStyle) writeBanner(b *strings.Builder, title string) {
 		// A smaller mark keeps both the identity and command list on one screen.
 		monkey := [...]string{"▄█▀█▀▀█▀█▄", "▀█▄ ██ ▄█▀", "   ▀██▀"}
 		for i, label := range []string{title, first, second} {
-			fmt.Fprintf(b, "  %-*s%-*s%s\n", wordmarkWidth, wordmark[i], monkeyWidth, monkey[i], label)
+			fmt.Fprintf(b, "  %s%-*s%s%-*s%s\n", dim, wordmarkWidth, wordmark[i], reset, monkeyWidth, monkey[i], label)
 		}
 		return
 	}
 
 	for _, row := range wordmark {
-		fmt.Fprintln(b, "  "+row)
+		fmt.Fprintln(b, "  "+dim+row+reset)
 	}
 	fmt.Fprintln(b)
 	fmt.Fprintln(b, "  ▄██▀ ▄███▄▄▄▄███▄ ▀██▄")
@@ -93,7 +98,7 @@ func (s guideStyle) writeBanner(b *strings.Builder, title string) {
 
 func startupGuide(root *cobra.Command, style guideStyle) string {
 	bold, reset := "", ""
-	if style.bold {
+	if style.ansi {
 		bold, reset = "\x1b[1m", "\x1b[0m"
 	}
 	var b strings.Builder
