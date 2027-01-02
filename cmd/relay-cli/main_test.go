@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestStartupGuide(t *testing.T) {
@@ -14,7 +15,7 @@ func TestStartupGuide(t *testing.T) {
 	root.InitDefaultHelpFlag()
 	root.InitDefaultVersionFlag()
 
-	plain := startupGuide(root, false)
+	plain := startupGuide(root, guideStyle{})
 	if strings.Contains(plain, "\x1b") || !strings.Contains(plain, "Relay CLI  v1.2.3") {
 		t.Fatalf("plain guide must include the build version without color escapes:\n%s", plain)
 	}
@@ -28,15 +29,59 @@ func TestStartupGuide(t *testing.T) {
 			t.Errorf("missing flag %q", flag)
 		}
 	}
-	for line := range strings.SplitSeq(plain, "\n") {
-		if len(line) > 80 {
-			t.Errorf("line wraps in an 80-column terminal: %q", line)
-		}
+	if strings.ContainsAny(plain, "▀▄█") {
+		t.Fatal("block characters in the ASCII fallback")
 	}
-	colored := startupGuide(root, true)
-	strip := strings.NewReplacer("\x1b[1m", "", "\x1b[36m", "", "\x1b[0m", "")
-	if colored == plain || strip.Replace(colored) != plain {
-		t.Error("color should change only the styling")
+	for name, style := range map[string]guideStyle{
+		"plain":   {},
+		"compact": {blocks: true},
+		"tall":    {blocks: true, tall: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			guide := startupGuide(root, style)
+			if strings.Contains(guide, "\x1b") || strings.Contains(guide, "█▀▀▀▄") != style.blocks {
+				t.Fatalf("unexpected unstyled guide:\n%s", guide)
+			}
+			if strings.Contains(guide, "▄██▀") != style.tall {
+				t.Fatalf("unexpected mascot layout:\n%s", guide)
+			}
+			rows := 23
+			if style.tall {
+				rows = 30
+			}
+			if strings.Count(guide, "\n") > rows-2 {
+				t.Errorf("guide leaves no room for the prompt in %d rows", rows)
+			}
+			for line := range strings.SplitSeq(guide, "\n") {
+				if utf8.RuneCountInString(line) >= 80 || strings.TrimRight(line, " ") != line {
+					t.Errorf("line wraps or has trailing spaces: %q", line)
+				}
+			}
+			style.color = true
+			colored := startupGuide(root, style)
+			strip := strings.NewReplacer("\x1b[1m", "", "\x1b[36m", "", "\x1b[0m", "")
+			if colored == guide || strip.Replace(colored) != guide {
+				t.Error("color should change only the styling")
+			}
+		})
+	}
+}
+
+func TestSupportsBlocks(t *testing.T) {
+	t.Setenv("WT_SESSION", "")
+	t.Setenv("LANG", "en_US.utf8")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LC_ALL", "")
+	if !supportsBlocks() {
+		t.Error("expected UTF-8 wordmark")
+	}
+	t.Setenv("LC_CTYPE", "C")
+	if supportsBlocks() {
+		t.Error("LC_CTYPE should override LANG")
+	}
+	t.Setenv("LC_ALL", "C.UTF-8")
+	if !supportsBlocks() {
+		t.Error("LC_ALL should override LC_CTYPE")
 	}
 }
 
