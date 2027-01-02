@@ -1,288 +1,305 @@
 # Relay CLI
 
-The Relay CLI is a local development and management tool for interacting with your Relay instance. It supports API authentication, endpoint management, event ingestion, and real-time event forwarding to local webhook handlers.
+Use `relay-cli` to register a webhook destination, send an event and inspect delivery. With `listen` you can also forward events to a handler running on your machine.
+
+[Local walkthrough](#local-walkthrough) · [Transcript](#walkthrough-transcript) · [Commands](#command-reference) · [Shell completion](#shell-completion)
 
 ## Installation
 
-Build the CLI from the repository root:
+### Build from source
+
+For the walkthrough, build the server and CLI from the **same checkout**. Older releases of `listen` can print the signing secret. Use a build that includes [the listener fixes](https://github.com/rajputomsingh/Relay/pull/263) before trying the signed examples.
+
+From the repository root, with the Go version in [go.mod](../go.mod) or newer, run the commands for your shell.
+
+```sh
+# macOS or Linux
+mkdir -p "$HOME/.local/bin"
+go build -o "$HOME/.local/bin/relay-cli" ./cmd/relay-cli
+export PATH="$HOME/.local/bin:$PATH"
+relay-cli --version
+```
 
 ```powershell
-go build -o relay-cli.exe ./cmd/relay-cli
+# Windows
+$bin = Join-Path $HOME 'bin'
+New-Item -ItemType Directory -Force $bin | Out-Null
+go build -o "$bin\relay-cli.exe" ./cmd/relay-cli
+$env:Path = "$bin;$env:Path"
+relay-cli --version
 ```
 
-Run the CLI:
+### Download a release
+
+Download the matching binary and `checksums.txt` from the **same** [release](https://github.com/rajputomsingh/Relay/releases). On macOS and Linux, `uname -m` reports your architecture.
+
+| Platform | File |
+| --- | --- |
+| macOS, Apple silicon (`arm64`) | `relay-cli-darwin-arm64` |
+| macOS, Intel (`x86_64`) | `relay-cli-darwin-amd64` |
+| Linux, ARM64 (`aarch64`) | `relay-cli-linux-arm64` |
+| Linux, x86-64 (`x86_64`) | `relay-cli-linux-amd64` |
+| Windows, x64 | `relay-cli-windows-amd64.exe` |
+
+On macOS or Linux, use the filename from the table. Check for `OK` before installing. On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`.
+
+```sh
+file=relay-cli-darwin-arm64
+awk -v file="$file" '$2 == file' checksums.txt | shasum -a 256 -c - &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 755 "$file" "$HOME/.local/bin/relay-cli" &&
+  export PATH="$HOME/.local/bin:$PATH"
+```
+
+In Windows PowerShell, run this from the download directory.
 
 ```powershell
-.\relay-cli.exe --help
+$file = 'relay-cli-windows-amd64.exe'
+$hash = (Get-FileHash $file -Algorithm SHA256).Hash
+if ((Get-Content checksums.txt) -notcontains "$hash  $file") {
+    throw 'Checksum mismatch'
+}
+$bin = Join-Path $HOME 'bin'
+New-Item -ItemType Directory -Force $bin | Out-Null
+Copy-Item $file "$bin\relay-cli.exe"
+$env:Path = "$bin;$env:Path"
 ```
 
-## Authentication
+The PATH changes above last for this session. For future sessions, add the export to your shell startup file or add the Windows directory to your user PATH. Run `relay-cli --version` and `relay-cli --help` to check the installation.
 
-Authenticate the CLI using your Relay API key:
+## Local walkthrough
 
-```powershell
-relay-cli login --api-key <your-api-key>
+Follow one `order.paid` event to two paths on the same receiver. **Relay** delivers to the registered endpoint at `/orders`. **Your CLI** forwards a copy to `/local`. Only the first request counts toward endpoint health.
+
+Use a disposable development environment with a fresh MongoDB on `127.0.0.1:27017`, ports 8080 and 9090 free, Go, Python 3, OpenSSL and curl. The example lets Relay reach private addresses and the server listens on all interfaces. Keep it off public networks. Use test keys only. Values passed in flags can appear in process listings.
+
+### 1. Start the server and receiver
+
+In the repository root, run `zsh -f` to open a fresh shell. Start with no Relay environment variables set. Keep this shell open through step 5. The temporary home keeps `login` away from your normal config. Stop if a setup command fails.
+
+```zsh
+umask 077
+demo=$(mktemp -d) || exit 1
+go build -o "$demo/" ./cmd/relay ./cmd/relay-cli || exit 1
+cp examples/webhook_receiver.py "$demo/" || exit 1
+cd "$demo" || exit 1
+export PATH="$demo:$PATH"
+export HOME="$demo"
+RELAY_API_KEY=$(openssl rand -hex 32) || exit 1
+HOOK_SECRET=$(openssl rand -hex 32) || exit 1
+
+APP_ENV=development PORT=8080 RELAY_LEGACY_TENANT_ID=workshop \
+  MONGODB_URI='mongodb://127.0.0.1:27017/?directConnection=true' \
+  MONGODB_DATABASE=relay_tutorial RELAY_WEBHOOK_URL_ALLOW_PRIVATE=true \
+  RELAY_API_KEY="$RELAY_API_KEY" RELAY_METRICS_API_KEY="$(openssl rand -hex 32)" \
+  ./relay >server.log 2>&1 &
+server=$!
+
+RELAY_WEBHOOK_SIGNING_SECRET="$HOOK_SECRET" \
+  python3 -u webhook_receiver.py >receiver.log 2>&1 &
+receiver=$!
 ```
 
-By default, the CLI connects to:
+Wait until the server is ready and the receiver prints its listening address. If either process exits, check its log before continuing. Keep the logs private.
 
-```text
-http://localhost:8080
+```zsh
+curl -fsS http://127.0.0.1:8080/readyz
+grep '^Receiver listening' receiver.log
+relay-cli --help
 ```
 
-The configuration is stored at:
+### 2. Log in and register the receiver
 
-```text
-~/.relay/config.json
-```
-
-On Unix-like systems, the configuration file is created with restrictive permissions (`0600`).
-
-## Endpoint Management
-
-### List endpoints
-
-Retrieve the endpoints configured for your Relay instance:
-
-```powershell
+```zsh
+relay-cli login --api-key "$RELAY_API_KEY"
+relay-cli endpoints list
+relay-cli endpoints create --name orders --url http://127.0.0.1:9090/orders --secret "$HOOK_SECRET"
 relay-cli endpoints list
 ```
 
-### Create an endpoint
+Login saves the key. The first list request tests it against Relay. The second list should show `orders` with `ENABLED` set to `true`. Copy its **endpoint ID** for step 5.
 
-Register a new webhook endpoint:
+### 3. Send an event and check delivery
 
-```powershell
-relay-cli endpoints create `
-  --name orders `
-  --url https://example.com/hook `
-  --secret whsec_...
+```zsh
+relay-cli events send --source shop --type order.paid --data '{"order_id":"o_42"}'
+relay-cli events list --limit 1
+grep -E '^(Path|Event-ID):' receiver.log
 ```
 
-### Check endpoint health
+`Sent event` gives you the **event ID**. `accepted` means Relay received it. Delivery runs asynchronously. Repeat the list and log checks until `DELIVERY` reads `delivered` and `/orders` shows the same ID. If delivery fails, inspect `receiver.log` and check that both sides use the same secret.
 
-Retrieve delivery health for an endpoint:
+### 4. Forward the same event locally
 
-```powershell
-relay-cli endpoints health ep_example
+```zsh
+relay-cli listen --forward-to http://127.0.0.1:9090/local --secret "$HOOK_SECRET"
 ```
 
-Example output:
+The first poll includes recent events, so you don't need to send another one. Wait for `shop/order.paid` and `→ 200`, then press **Ctrl+C**. Compare the paths and IDs.
 
-```text
-success rate (1h):     95%
-attempts (1h):         100
-successes (1h):        95
-failures (1h):         5
-consecutive failures:  0
-last success:          2026-11-17T09:30:00Z
-last failure:          2026-11-17T09:00:00Z
+```zsh
+grep -E '^(Path|Event-ID):' receiver.log
 ```
 
-The success rate is a percentage from 0 to 100. The rate and attempt counts cover
-the past hour; consecutive failures and the latest timestamps reflect delivery
-history. Timestamps use RFC 3339 format and appear as `-` when no corresponding
-delivery exists. Use `relay-cli endpoints health --help` for command help.
+You should see `/orders` and `/local` with the same event ID. The example receiver verifies each signature before logging the request.
 
-## Sending Events
+### 5. Check health and stop the demo
 
-Send events to Relay using the CLI:
+Replace `YOUR_ENDPOINT_ID` with the **endpoint ID** from step 2.
 
-```powershell
-relay-cli events send `
-  --source my-app `
-  --type user.created `
-  --data '{"user_id":"u_1"}'
+```zsh
+relay-cli endpoints health YOUR_ENDPOINT_ID
 ```
 
-### Custom Idempotency Key
+With one successful delivery and no retries, expect one attempt, one success and a 100% success rate. A dash means there is no recorded timestamp for that outcome.
 
-Specify a unique event identifier using `--unique-id`:
+Run `jobs -l` to check that both jobs are still the ones you started. If so, stop them and leave the temporary shell.
 
-```powershell
-relay-cli events send `
-  --source my-app `
-  --type user.created `
-  --unique-id evt-001 `
-  --data '{"user_id":"u_1"}'
+```zsh
+kill "$receiver" "$server"
+wait
+pwd
+exit
 ```
 
-If `--unique-id` is omitted, the CLI automatically generates one.
+Remove the temporary directory printed by `pwd`. It contains the saved key and local logs. Discard the test database with your disposable MongoDB instance.
 
-## Listening for Events
+## Walkthrough transcript
 
-The `listen` command provides a local webhook forwarding workflow, similar to `stripe listen`.
+[Watch the captioned recording](../assets/relay-cli.mp4?raw=1) or [open the animated preview](../assets/relay-cli.webp). The recording uses the commands above. Times and IDs will differ on your machine.
 
-Forward incoming Relay events to your local application:
+| Time | What happens |
+| --- | --- |
+| 00:00 | `relay-cli --help` shows the workflow, examples and flags. |
+| 00:10 | `login` saves the local API key to `~/.relay/config.json`. |
+| 00:20 | The endpoint list starts empty. Creating `orders` registers `/orders` and the list shows it enabled. |
+| 00:35 | `events send` returns an ID for `order.paid`. The receiver logs it at `/orders`. |
+| 00:50 | `events list --limit 1` shows `accepted` and `delivered` for that ID. |
+| 01:05 | `listen` polls every two seconds and reports HTTP 200 for `/local`. |
+| 01:20 | Both paths show the original ID. Ctrl+C stops the listener. |
+| 01:35 | `endpoints health` shows one successful attempt and zero failures in the last hour. |
 
-```powershell
-relay-cli listen --forward-to http://localhost:3000/webhook
+## Command reference
+
+Run `relay-cli` or `relay-cli --help` for the command list. Use `relay-cli help events send` or `relay-cli events send --help` for a single command. `-h` is short for `--help`. `-v` or `--version` prints the build version.
+
+The root guide adapts to terminal height. Small or basic terminals, redirected output and subcommand help keep the standard text layout. Set `NO_COLOR=1` to turn off bold headings, or pipe `relay-cli --help` to `cat` for plain help without the wordmark.
+
+### Authentication
+
+- `relay-cli login --api-key KEY` saves a plaintext key in `~/.relay/config.json` (`$HOME\.relay\config.json` on Windows). Use a private account and protect the file. Login itself makes no API request.
+- Pass `--api-key KEY` to an API command to override the saved key for that invocation. The CLI doesn't read `RELAY_API_KEY` automatically. The shell expands it in the walkthrough.
+- `--api-url URL` defaults to `http://localhost:8080`. Pass it on **each** command for another server, even after login. Use HTTPS for a remote server.
+
+### Endpoint management
+
+Start each command with `relay-cli`. Use the ID from `endpoints list`.
+
+| Command | What it does |
+| --- | --- |
+| `endpoints list` | Show IDs, names, URLs and whether each endpoint is enabled. |
+| `endpoints create --url URL` | Register a destination. Optional flags are `--name`, `--secret`, `--max-attempts` (default 5) and `--rate-limit-rps` (default 10). |
+| `endpoints update ID` | Supply at least one field. Accepts all create flags plus `--enabled=true` or `--enabled=false`. Fields you omit stay unchanged. |
+| `endpoints delete ID` | Confirm with `y` or `yes`, or pass `--yes` to skip the prompt. The server disables the endpoint. It remains listed and can be re-enabled with `update`. |
+| `endpoints health ID` | Show attempts, successes, failures and success rate for the last hour, consecutive failures and latest success and failure times. Missing times appear as `-`. |
+
+`--max-attempts` accepts 1–20. `--rate-limit-rps` accepts 1–1000 requests per second or 0 for unlimited. `--secret` configures signing on deliveries **from Relay**. The create result shows whether the endpoint has a secret.
+
+```sh
+relay-cli endpoints update "$ENDPOINT_ID" --max-attempts 2 --rate-limit-rps 4
+relay-cli endpoints update "$ENDPOINT_ID" --enabled=false
+relay-cli endpoints update "$ENDPOINT_ID" --enabled=true
 ```
 
-If your endpoint requires signature verification, provide its webhook secret:
+### Sending events
 
-```powershell
-relay-cli listen `
-  --forward-to http://localhost:3000/webhook `
-  --secret whsec_...
+`relay-cli events send --source NAME --type TYPE` accepts a JSON object as `--data`, either inline or from a file prefixed with `@`. The default is `{}`. Each invocation generates an idempotency key unless you set `--unique-id`. Reuse that key to retry the same submission.
+
+```sh
+relay-cli events send --source shop --type order.paid --data '@order.json' --unique-id shop-43
 ```
 
-To forward only selected sources and event types, use client-side filters:
+### Listing and replaying events
 
-```powershell
-relay-cli listen `
-  --forward-to http://localhost:3000/webhook `
-  --filter-source "my-app,other-app" `
-  --filter-type "user.created,user.updated"
+`relay-cli events list` shows the newest events first. The `STATUS` column is the ingestion status. `--status` filters **delivery** instead.
+
+| Flag | Values |
+| --- | --- |
+| `--status` | `pending`, `processing`, `delivered`, `failed`, `disabled` or `no_destination` |
+| `--limit` | 1–100 events per page, default 50 |
+| `--cursor` | Copy the next cursor from the previous page and keep the same filter. |
+
+```sh
+relay-cli events list --status failed --limit 5
+relay-cli events list --status failed --limit 5 --cursor "$CURSOR"
+relay-cli events replay "$EVENT_ID"
 ```
 
-Values match exactly and are case-sensitive. An event may match any value within
-one flag, but must match both flags when both are set. Whitespace around values
-and empty comma-separated entries are ignored; an empty filter accepts all values.
-Non-matching events are neither forwarded nor printed. Filtering happens locally
-after events are fetched and does not change the server-side event list.
+After fixing the destination, use `events replay` with the failed **event ID**. It reports how many deliveries Relay requeued. Replaying an already delivered event with no failed deliveries returns HTTP 409. Recheck the delivery column to see the outcome.
 
-Each forwarded request includes the following headers:
+### Listening for events
 
-| Header              | Description                                         |
-| ------------------- | --------------------------------------------------- |
-| `X-Relay-Event-ID`  | Unique identifier of the event                      |
-| `X-Relay-Timestamp` | Unix timestamp in seconds                           |
-| `X-Relay-Signature` | `v1=<hex HMAC-SHA256>`, sent when `--secret` is set |
+`relay-cli listen --forward-to URL` posts the event JSON to a handler you control. It forwards the newest page first, then follows new arrivals across pages. Restarting the listener can send recent events again.
 
-### Signature Verification
+| Flag | Effect |
+| --- | --- |
+| `--forward-to URL` | Required destination for local POSTs. |
+| `--secret KEY` | Sign each forwarded request. This is independent of the endpoint's signing secret. |
+| `--interval 2s` | Poll interval, positive and at most 24 hours. Default 2 seconds. |
+| `--forward-timeout 10s` | Positive timeout per POST. Default 10 seconds. |
+| `--filter-source NAMES` | Comma-separated sources. Empty matches all. |
+| `--filter-type TYPES` | Comma-separated event types. Empty matches all. |
 
-When `--secret` is provided, `relay-cli` signs forwarded requests the same way the Relay server signs webhooks. The signature is an HMAC-SHA256 over the timestamp, a period, and the raw request body:
-
-```text
-X-Relay-Signature: v1=<hex(HMAC_SHA256(secret, timestamp + "." + body))>
+```sh
+relay-cli listen --forward-to http://127.0.0.1:9090/local --secret "$HOOK_SECRET" \
+  --filter-source shop,store --filter-type order.paid --interval 5s
 ```
 
-Verify forwarded requests with the SDK helpers, the same as webhooks sent by the server. See the [webhook signing protocol](webhook-signing.md) for details.
+Filters run in the CLI. This example accepts `order.paid` from either `shop` or `store`. Unmatched events are skipped. The listener retries a failed POST before advancing. It requires a 2xx response and does not follow redirects. Press Ctrl+C to stop.
 
-Press `Ctrl+C` to stop listening.
-
-## Local Development Workflow
-
-A typical local development session involves running Relay, starting a webhook receiver, and forwarding events.
-
-**1. Start your local Relay instance**
-
-```powershell
-go run ./cmd/relay
-```
-
-**2. Start a local webhook receiver**
-
-Run your application on port `3000` with a handler configured for `/webhook`.
-
-**3. Authenticate the CLI**
-
-```powershell
-relay-cli login --api-key test-key-123
-```
-
-**4. List configured endpoints**
-
-```powershell
-relay-cli endpoints list
-```
-
-**5. Send a test event**
-
-```powershell
-relay-cli events send `
-  --source my-app `
-  --type user.created `
-  --data '{"user_id":"u_1"}'
-```
-
-**6. Forward events to your local application**
-
-```powershell
-relay-cli listen --forward-to http://localhost:3000/webhook
-```
-
-## Command Reference
-
-| Command                      | Description                                    |
-| ---------------------------- | ---------------------------------------------- |
-| `relay-cli --help`           | Display available commands                     |
-| `relay-cli login`            | Authenticate using an API key                  |
-| `relay-cli endpoints list`   | List registered endpoints                      |
-| `relay-cli endpoints health <id>` | Show endpoint delivery health             |
-| `relay-cli endpoints create` | Register a webhook endpoint                    |
-| `relay-cli events send`      | Publish an event                               |
-| `relay-cli listen`           | Forward incoming events to a local application |
-
-## Building from Source
-
-Build all Relay packages:
-
-```powershell
-go build ./...
-```
-
-Build the standalone CLI binary:
-
-```powershell
-go build -o bin/relay-cli.exe ./cmd/relay-cli
-```
-
-Run the CLI:
-
-```powershell
-.\bin\relay-cli.exe --help
-```
-
-## Quality Checks
-
-Run the project linter:
-
-```powershell
-golangci-lint run --config=.golangci.yml ./...
-```
-
-The CLI should compile successfully and pass the configured lint checks before submitting changes.
-
----
-
-Part of the [Relay](https://github.com/rajputomsingh/Relay) project.
+Each POST includes `X-Relay-Event-ID` and `X-Relay-Timestamp` (Unix seconds). Use the event ID to recognize duplicates. With `--secret`, the CLI adds `X-Relay-Signature`. Verify the signature against the raw body before parsing JSON, as described in the [signing protocol](webhook-signing.md).
 
 ## Shell completion
 
-Relay CLI supports shell completion for PowerShell, Bash, Zsh, and Fish.
+Put `relay-cli` on PATH first. Run `relay-cli completion SHELL --help` for shell-specific instructions. Each generator also accepts `--no-descriptions`.
 
-### PowerShell
+### Zsh
 
-Add this to your PowerShell profile (`$PROFILE`):
+Run these lines in the current session or add them to `~/.zshrc`. If your shell already calls `compinit`, use just the last line after it.
 
-```powershell
-relay-cli completion powershell | Out-String | Invoke-Expression
+```zsh
+autoload -Uz compinit
+compinit
+source <(relay-cli completion zsh)
 ```
 
 ### Bash
+
+Install and load `bash-completion`. Run this line now or add it after the completion setup in `~/.bashrc`.
 
 ```bash
 source <(relay-cli completion bash)
 ```
 
-To persist:
-
-```bash
-relay-cli completion bash > /etc/bash_completion.d/relay-cli
-```
-
-### Zsh
-
-```zsh
-relay-cli completion zsh > "${fpath[1]}/_relay-cli"
-```
-
 ### Fish
 
+Run `relay-cli completion fish | source` for this session. For future sessions, save the generated file.
+
 ```fish
+mkdir -p ~/.config/fish/completions
 relay-cli completion fish > ~/.config/fish/completions/relay-cli.fish
 ```
 
-After installation, restart your shell and use Tab completion.
+### PowerShell
+
+Run this in the current session or add the line to your PowerShell profile (`$PROFILE`).
+
+```powershell
+relay-cli completion powershell | Out-String | Invoke-Expression
+```
+
+Type `relay-cli endpoints`, add a space and press Tab to check completion.
+
+## Quality checks
+
+From the repository root, run `go test ./cmd/relay-cli`, `go build ./...` and `golangci-lint run --config=.golangci.yml ./...`. See the [contributor guide](../CONTRIBUTING.md#validation) for the full suite and MongoDB setup.
