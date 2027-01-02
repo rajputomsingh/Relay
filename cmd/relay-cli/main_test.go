@@ -79,6 +79,21 @@ func TestStartupGuide(t *testing.T) {
 	}
 }
 
+func TestCompactBannerFitsEightyColumns(t *testing.T) {
+	// Some Windows consoles count the style sequences toward the wrap
+	// column. Don't split a logo row, even in the development build.
+	root := newRootCmd()
+	for _, v := range []string{"0.1.0-dev", "v1.2.3"} {
+		root.Version = v
+		guide := startupGuide(root, guideStyle{blocks: true, ansi: true})
+		for line := range strings.SplitSeq(guide, "\n") {
+			if n := utf8.RuneCountInString(line); n >= 80 {
+				t.Errorf("line wraps at 80 columns (%d including styles): %q", n, line)
+			}
+		}
+	}
+}
+
 func TestSupportsBlocks(t *testing.T) {
 	t.Setenv("WT_SESSION", "")
 	t.Setenv("LANG", "en_US.utf8")

@@ -12,8 +12,8 @@ import (
 
 // Column widths include the gap before the next element in the compact banner.
 const (
-	wordmarkWidth      = 32
-	monkeyWidth        = 14
+	wordmarkWidth      = 30
+	monkeyWidth        = 11
 	compactTitleColumn = 2 + wordmarkWidth + monkeyWidth
 )
 
@@ -33,7 +33,7 @@ func terminalHelp(root *cobra.Command) func(*cobra.Command, []string) {
 			plain(cmd, args)
 			return
 		}
-		ansi := os.Getenv("NO_COLOR") == "" && (os.Getenv("TERM") != "" || os.Getenv("WT_SESSION") != "")
+		ansi := os.Getenv("NO_COLOR") == "" && supportsANSI(out)
 		style := guideStyle{blocks: supportsBlocks(), tall: height >= 31, ansi: ansi}
 		if _, err := io.WriteString(out, startupGuide(root, style)); err != nil {
 			cmd.PrintErrln(err)
