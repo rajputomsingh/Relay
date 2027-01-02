@@ -120,7 +120,7 @@ relay-cli events list --limit 1
 To test a handler on port 3000, run `relay-cli listen --forward-to http://127.0.0.1:3000/webhook`. It starts with the current page of events. See [signing, filters and retries](docs/cli.md#listening-for-events) before forwarding to a handler that changes data.
 
 <details>
-<summary>Watch one webhook reach two paths (1 min 45 s, captioned)</summary>
+<summary>Watch one webhook reach two paths in the terminal (1 min 48 s)</summary>
 
 [![Relay delivers order.paid to /orders, then relay-cli listen forwards the same event ID to /local. The endpoint counts one successful delivery.](assets/relay-cli.webp)](assets/relay-cli.mp4?raw=1)
 

@@ -166,7 +166,7 @@ Remove the temporary directory printed by `pwd`. It contains the saved key and l
 
 ## Walkthrough transcript
 
-[Watch the captioned recording](../assets/relay-cli.mp4?raw=1) or [open the animated preview](../assets/relay-cli.webp). The recording uses the commands above. Times and IDs will differ on your machine.
+[Watch the terminal session](../assets/relay-cli.mp4?raw=1) or [open the animated preview](../assets/relay-cli.webp). The top pane runs the CLI. The lower pane filters the receiver log to show only paths and event IDs. Your times and IDs will differ.
 
 | Time | What happens |
 | --- | --- |
@@ -174,9 +174,11 @@ Remove the temporary directory printed by `pwd`. It contains the saved key and l
 | 00:10 | `login` saves the local API key to `~/.relay/config.json`. |
 | 00:20 | The endpoint list starts empty. Creating `orders` registers `/orders` and the list shows it enabled. |
 | 00:35 | `events send` returns an ID for `order.paid`. The receiver logs it at `/orders`. |
+| 00:44 | The receiver pane opens. `tail` and `grep` show the path and event ID as requests arrive. |
 | 00:50 | `events list --limit 1` shows `accepted` and `delivered` for that ID. |
+| 00:57 | `listen --help` explains which events are forwarded first. |
 | 01:05 | `listen` polls every two seconds and reports HTTP 200 for `/local`. |
-| 01:20 | Both paths show the original ID. Ctrl+C stops the listener. |
+| 01:20 | `/orders` and `/local` show the same ID. Ctrl+C stops the log viewer, then the listener. |
 | 01:35 | `endpoints health` shows one successful attempt and zero failures in the last hour. |
 
 ## Command reference
