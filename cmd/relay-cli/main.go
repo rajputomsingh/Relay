@@ -14,6 +14,13 @@ var (
 )
 
 func main() {
+	if err := newRootCmd().Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:     "relay-cli",
 		Short:   "Relay CLI for local webhook development",
@@ -28,9 +35,6 @@ func main() {
 		newEventsCmd(),
 		newListenCmd(),
 	)
-
-	if err := root.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
+	root.SetHelpFunc(terminalHelp(root))
+	return root
 }
