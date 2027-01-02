@@ -108,30 +108,25 @@ If the containers fail to start or Relay cannot reach MongoDB, see the [Docker C
 
 ## relay-cli
 
-The fastest way to test webhooks locally. Download the binary for your platform from the [latest release](https://github.com/rajputomsingh/relay/releases/latest), then:
+Send an event, see whether Relay delivered it and forward a copy to a local handler. Start with [the local walkthrough](docs/cli.md#local-walkthrough). If you already have Relay running and its API key in `RELAY_API_KEY`, try these commands.
 
-```bash
-relay-cli login --api-key <your-key>
+```sh
+relay-cli login --api-key "$RELAY_API_KEY"
 relay-cli endpoints list
-relay-cli events send --source my-app --type user.created --data '{"user_id":"u_1"}'
+relay-cli events send --source shop --type order.paid --data '{"order_id":"o_42"}'
+relay-cli events list --limit 1
 ```
 
-Forward events to a local receiver, the same way `stripe listen` works:
+To test a handler on port 3000, run `relay-cli listen --forward-to http://127.0.0.1:3000/webhook`. It starts with the current page of events. See [signing, filters and retries](docs/cli.md#listening-for-events) before forwarding to a handler that changes data.
 
-```bash
-relay-cli listen --forward-to http://localhost:3000/webhook --secret whsec_...
-```
+<details>
+<summary>Watch one webhook reach two paths in the terminal (1 min 48 s)</summary>
 
-Each forwarded request includes `X-Relay-Event-ID`, `X-Relay-Timestamp`, and `X-Relay-Signature` (HMAC-SHA256).
+[![Relay delivers order.paid to /orders, then relay-cli listen forwards the same event ID to /local. The endpoint counts one successful delivery.](assets/relay-cli.webp)](assets/relay-cli.mp4?raw=1)
 
-| Command                                         | Purpose                                     |
-| ----------------------------------------------- | ------------------------------------------- |
-| `relay-cli login`                               | Save your API key to `~/.relay/config.json` |
-| `relay-cli endpoints create/list/update/delete` | Manage endpoints                            |
-| `relay-cli events send/list/replay`             | Send, inspect, and replay events            |
-| `relay-cli listen`                              | Forward signed events to a local receiver   |
+</details>
 
-Available for Linux (amd64/arm64), macOS (Intel/Apple Silicon), and Windows (amd64). Each binary is published with SHA256 checksums. See [docs/cli.md](docs/cli.md) for full usage and shell completion setup.
+[Download the MP4](assets/relay-cli.mp4?raw=1) · [Read the transcript](docs/cli.md#walkthrough-transcript) · [Command reference](docs/cli.md#command-reference) · [Install on macOS, Linux or Windows](docs/cli.md#installation) · [Shell completion](docs/cli.md#shell-completion)
 
 ## Sending Events
 
