@@ -17,7 +17,7 @@ func TestStartupGuide(t *testing.T) {
 
 	plain := startupGuide(root, guideStyle{})
 	if strings.Contains(plain, "\x1b") || !strings.Contains(plain, "Relay CLI  v1.2.3") {
-		t.Fatalf("plain guide must include the build version without color escapes:\n%s", plain)
+		t.Fatalf("plain guide must include the build version without escape codes:\n%s", plain)
 	}
 	for _, cmd := range root.Commands() {
 		if !strings.Contains(plain, "    "+cmd.Name()+" ") {
@@ -42,12 +42,12 @@ func TestStartupGuide(t *testing.T) {
 			if strings.Contains(guide, "\x1b") || strings.Contains(guide, "█▀▀▀▄") != style.blocks {
 				t.Fatalf("unexpected unstyled guide:\n%s", guide)
 			}
-			if strings.Contains(guide, "▄██▀") != style.tall {
+			if strings.Contains(guide, "▄██▀") != style.tall || strings.Contains(guide, "▄█▀█") != (style.blocks && !style.tall) {
 				t.Fatalf("unexpected mascot layout:\n%s", guide)
 			}
 			rows := 23
 			if style.tall {
-				rows = 30
+				rows = 31
 			}
 			if strings.Count(guide, "\n") > rows-2 {
 				t.Errorf("guide leaves no room for the prompt in %d rows", rows)
@@ -57,11 +57,11 @@ func TestStartupGuide(t *testing.T) {
 					t.Errorf("line wraps or has trailing spaces: %q", line)
 				}
 			}
-			style.color = true
-			colored := startupGuide(root, style)
-			strip := strings.NewReplacer("\x1b[1m", "", "\x1b[36m", "", "\x1b[0m", "")
-			if colored == guide || strip.Replace(colored) != guide {
-				t.Error("color should change only the styling")
+			style.bold = true
+			styled := startupGuide(root, style)
+			strip := strings.NewReplacer("\x1b[1m", "", "\x1b[0m", "")
+			if strings.Count(styled, "\x1b[1m") != 4 || strip.Replace(styled) != guide {
+				t.Error("only bold and reset may change the guide")
 			}
 		})
 	}

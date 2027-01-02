@@ -10,8 +10,12 @@ import (
 	"golang.org/x/term"
 )
 
-// Keep the compact title and its wordmark on the same line.
-const compactTitleColumn = 35
+// Column widths include the gap before the next element in the compact banner.
+const (
+	wordmarkWidth      = 32
+	monkeyWidth        = 14
+	compactTitleColumn = 2 + wordmarkWidth + monkeyWidth
+)
 
 // Only replace root help on a terminal. Keep Cobra's output for pipes,
 // completions, subcommands and terminals too small to fit the guide.
@@ -29,8 +33,8 @@ func terminalHelp(root *cobra.Command) func(*cobra.Command, []string) {
 			plain(cmd, args)
 			return
 		}
-		color := os.Getenv("NO_COLOR") == "" && (os.Getenv("TERM") != "" || os.Getenv("WT_SESSION") != "")
-		style := guideStyle{blocks: supportsBlocks(), tall: height >= 30, color: color}
+		bold := os.Getenv("NO_COLOR") == "" && (os.Getenv("TERM") != "" || os.Getenv("WT_SESSION") != "")
+		style := guideStyle{blocks: supportsBlocks(), tall: height >= 31, bold: bold}
 		if _, err := io.WriteString(out, startupGuide(root, style)); err != nil {
 			cmd.PrintErrln(err)
 		}
@@ -50,13 +54,13 @@ func supportsBlocks() bool {
 }
 
 type guideStyle struct {
-	blocks, tall, color bool
+	blocks, tall, bold bool
 }
 
 func (s guideStyle) writeBanner(b *strings.Builder, title string) {
-	const about = "Webhook delivery infrastructure"
+	const first, second = "Webhook delivery", "infrastructure"
 	if !s.blocks {
-		fmt.Fprintf(b, "  %s\n  %s\n", title, about)
+		fmt.Fprintf(b, "  %s\n  %s\n", title, first+" "+second)
 		return
 	}
 
@@ -65,15 +69,11 @@ func (s guideStyle) writeBanner(b *strings.Builder, title string) {
 		"█▀▀█  █▀▀▀  █     █▀▀▀█   █",
 		"▀   ▀ ▀▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀",
 	}
-	pulse := func(line string) string {
-		if !s.color {
-			return line
-		}
-		return "\x1b[36m" + line + "\x1b[0m"
-	}
 	if !s.tall {
-		for i, label := range []string{title, about, pulse("----------/\\/\\-------------")} {
-			fmt.Fprintf(b, "  %-*s%s\n", compactTitleColumn-2, wordmark[i], label)
+		// A smaller mark keeps both the identity and command list on one screen.
+		monkey := [...]string{"▄█▀█▀▀█▀█▄", "▀█▄ ██ ▄█▀", "   ▀██▀"}
+		for i, label := range []string{title, first, second} {
+			fmt.Fprintf(b, "  %-*s%-*s%s\n", wordmarkWidth, wordmark[i], monkeyWidth, monkey[i], label)
 		}
 		return
 	}
@@ -82,17 +82,18 @@ func (s guideStyle) writeBanner(b *strings.Builder, title string) {
 		fmt.Fprintln(b, "  "+row)
 	}
 	fmt.Fprintln(b)
-	fmt.Fprintln(b, "  ▄██▀ ▄▄████▄▄████▄▄ ▀██▄")
-	fmt.Fprintln(b, "  ██▀ ██▀  ▄ ██   ▄▀██ ▀██   "+title)
-	fmt.Fprintln(b, "   ▀  ██▄   ▄██▄   ▄██  ▀    "+about)
-	fmt.Fprintln(b, "       ▀▀███▀██▀███▀▀        "+pulse("----------/\\    /----------"))
-	fmt.Fprintln(b, "         ██████████          "+pulse("            \\  /"))
-	fmt.Fprintln(b, "          ▀██████▀           "+pulse("             \\/"))
+	fmt.Fprintln(b, "  ▄██▀ ▄███▄▄▄▄███▄ ▀██▄")
+	fmt.Fprintln(b, "  ███ ██  █████  ███ ███   "+title)
+	fmt.Fprintln(b, "   ▀  ██   ████   ██  ▀    "+first)
+	fmt.Fprintln(b, "       ▀████▀▀████▀        "+second)
+	fmt.Fprintln(b, "        ██████████")
+	fmt.Fprintln(b, "        ▀████████▀")
+	fmt.Fprintln(b, "         ▀▀████▀")
 }
 
 func startupGuide(root *cobra.Command, style guideStyle) string {
 	bold, reset := "", ""
-	if style.color {
+	if style.bold {
 		bold, reset = "\x1b[1m", "\x1b[0m"
 	}
 	var b strings.Builder
